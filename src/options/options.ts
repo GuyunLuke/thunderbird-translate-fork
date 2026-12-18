@@ -86,9 +86,14 @@ function currentMode(): string {
     return apiModeSelect.value;
 }
 
-// Gemini 2.x models are no longer supported and are hidden from the dropdowns.
+// Gemini 1.x / 2.x models are retired and hidden from the dropdowns.
 function isUnsupportedGeminiModel(model: string): boolean {
-    return /^gemini-2\b/i.test((model || "").trim());
+    return /^gemini-[12]\b/i.test((model || "").trim());
+}
+
+// Non-text variants returned by the models endpoint (image / TTS / live audio...).
+function isNonTranslationGeminiModel(model: string): boolean {
+    return /(?:-image|-tts|-live\b|robotics|nano-banana)/i.test(model || "");
 }
 
 async function showStatus(key: string, color: string): Promise<void> {
@@ -195,13 +200,20 @@ async function restoreSavedModelsForMode(mode: string): Promise<void> {
         ? storage[FALLBACK_MODELS_STORAGE_KEY[mode]]
         : [];
     if (mode === "gemini") {
-        // Gemini 2.x is no longer supported; ignore legacy saved values.
+        // Gemini 1.x / 2.x are retired; ignore legacy saved values.
         if (isUnsupportedGeminiModel(savedModel)) {
             savedModel = "";
         }
         savedFallbacks = savedFallbacks.filter(
             (m) => !isUnsupportedGeminiModel(m),
         );
+        // Promote the first surviving fallback to primary and shift the rest,
+        // so the promoted model does not also stay in a fallback slot.
+        if (!savedModel && savedFallbacks.length) {
+            savedModel = savedFallbacks[0];
+            savedFallbacks = savedFallbacks.slice(1);
+        }
+        savedFallbacks = savedFallbacks.filter((m) => m !== savedModel);
     }
 
     const seedModels = [savedModel, ...savedFallbacks].filter(Boolean);
@@ -338,7 +350,12 @@ async function fetchModelList(mode: string, apiKey: string): Promise<string[]> {
                         m.supportedGenerationMethods.includes("generateContent"),
                 )
                 .map((m: { name?: string }) => (m.name || "").replace(/^models\//, ""))
-                .filter((name: string) => Boolean(name) && !isUnsupportedGeminiModel(name));
+                .filter(
+                    (name: string) =>
+                        Boolean(name) &&
+                        !isUnsupportedGeminiModel(name) &&
+                        !isNonTranslationGeminiModel(name),
+                );
         }
 
         const baseUrl =

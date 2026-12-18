@@ -8,7 +8,7 @@
 	"browser_specific_settings": {
 		"gecko": {
 			"id": "thunderbird-translate-fork@guyunluke",
-			"strict_min_version": "78.0"
+			"strict_min_version": "82.0"
 		}
 	},
 	"browser_action": {
@@ -31,6 +31,7 @@
 	},
 	"permissions": [
 		"messagesRead",
+		"messagesModify",
 		"menus",
 		"storage",
 		"tabs",

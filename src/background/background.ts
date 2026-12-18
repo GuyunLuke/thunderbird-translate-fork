@@ -849,20 +849,29 @@ async function fetchWithTimeout(
     }
 }
 
-// Gemini 2.x is no longer supported. Gemini 3 / 4 use thinkingLevel
-// (thinkingBudget is deprecated: sending it to Gemini 4 is a hard 400 and to
-// Gemini 3.x causes intermittent 400s).
+type GeminiThinkingLevel = "minimal" | "low";
+type GeminiThinkingStage = GeminiThinkingLevel | "none";
+
+// Gemini 1.x / 2.x are retired (Gemini 2.5 models shut down on 2026-10-20) and
+// are dropped from the model chain.
 function isUnsupportedGeminiModel(model: string): boolean {
-    return /^gemini-2\b/i.test(model.trim());
+    return /^gemini-[12]\b/i.test(model.trim());
 }
 
-function buildGeminiThinkingConfig(
+// "minimal" is accepted by flash-lite and the early 3.x flash models
+// (3-flash / 3.5-flash / 3.6-flash). Gemini 3.7 / 3.8, 3.x Pro and all Gemini 4
+// models reject "minimal" with a 400, so they start at "low".
+function getInitialGeminiThinkingLevel(
     model: string,
-): Record<string, unknown> | undefined {
-    if (/gemini-[34]/i.test(model)) {
-        return { thinkingLevel: "minimal" };
+): GeminiThinkingLevel | undefined {
+    const m = model.trim().toLowerCase();
+    if (!/^gemini-[3-9]\b/.test(m) && !/^gemini-\d{2,}\b/.test(m)) {
+        return undefined;
     }
-    return undefined;
+    if (m.includes("flash-lite") || /^gemini-3(\.(5|6))?-flash\b/.test(m)) {
+        return "minimal";
+    }
+    return "low";
 }
 
 async function callGeminiSingle(
@@ -870,18 +879,19 @@ async function callGeminiSingle(
     systemPrompt: string,
     model: string,
     apiKey: string,
-    allowThinkingConfig: boolean = true,
+    thinkingStage?: GeminiThinkingStage,
 ): Promise<string> {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
 
     const generationConfig: Record<string, unknown> = {
         temperature: 0.15,
     };
-    const thinkingConfig = allowThinkingConfig
-        ? buildGeminiThinkingConfig(model)
-        : undefined;
-    if (thinkingConfig) {
-        generationConfig.thinkingConfig = thinkingConfig;
+    const stage =
+        thinkingStage === undefined
+            ? getInitialGeminiThinkingLevel(model)
+            : thinkingStage;
+    if (stage && stage !== "none") {
+        generationConfig.thinkingConfig = { thinkingLevel: stage };
     }
 
     const requestBody = {
@@ -908,12 +918,14 @@ async function callGeminiSingle(
 
     if (!response.ok) {
         const errorData = await response.text();
-        if (
-            response.status === 400 &&
-            allowThinkingConfig &&
-            /thinking/i.test(errorData)
-        ) {
-            return callGeminiSingle(text, systemPrompt, model, apiKey, false);
+        if (response.status === 400 && /thinking/i.test(errorData)) {
+            // Two-step ladder: minimal -> low -> omit thinkingConfig.
+            if (stage === "minimal") {
+                return callGeminiSingle(text, systemPrompt, model, apiKey, "low");
+            }
+            if (stage === "low") {
+                return callGeminiSingle(text, systemPrompt, model, apiKey, "none");
+            }
         }
 
         const retryable =

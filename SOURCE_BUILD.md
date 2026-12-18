@@ -6,15 +6,22 @@ This add-on is written in TypeScript and built with esbuild. The submitted
 ```bash
 npm install          # installs pinned devDependencies from package-lock.json
 npm run build:prod   # esbuild: bundles TypeScript modules + minifies JS into dist/
+npm run build:xpi    # web-ext build: packages dist/ into the .xpi
 ```
 
-The build produces `dist/` containing the same files as the `.xpi`
-(`manifest.json`, `src/**`, `_locales/**`). The `.xpi` is simply a zip of
-`dist/`:
+`build:prod` produces `dist/` containing the same files as the `.xpi`
+(`manifest.json`, `src/**`, `_locales/**`). `build:xpi` then packages
+`dist/` with Mozilla's official `web-ext` CLI (a devDependency, so no system
+`zip` command or other platform tool is required):
 
 ```bash
-cd dist && zip -oX -r ../thunderbird-translate-fork.xpi *
+web-ext build --source-dir=dist --overwrite-dest \
+  --filename "thunderbird-translate-fork-{version}.xpi"
 ```
+
+The resulting file is
+`web-ext-artifacts/thunderbird-translate-fork-<version>.xpi` (exact output
+path is printed by `web-ext build`).
 
 What esbuild does during `build:prod`:
 

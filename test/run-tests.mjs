@@ -393,7 +393,7 @@ await test("401 不触发回退，并显示本地化简短错误（不泄露原�
     assert.ok(!banner.content.includes("SECRET_DETAIL"));
 });
 
-await test("Gemini 请求：systemInstruction + x-goog-api-key 头 + 关闭 thinking + 边界标签", async () => {
+await test("Gemini 请求：systemInstruction + x-goog-api-key 头 + 思考档位 + 边界标签", async () => {
     const env = createBackgroundEnv({
         apiKeyGemini: "secret-key",
         modelGemini: "gemini-3.8-flash",
@@ -415,11 +415,11 @@ await test("Gemini 请求：systemInstruction + x-goog-api-key 头 + 关闭 thin
     );
     assert.deepEqual(call.body.generationConfig, {
         temperature: 0.15,
-        thinkingConfig: { thinkingLevel: "minimal" },
+        thinkingConfig: { thinkingLevel: "low" },
     });
 });
 
-await test("Gemini 400 提示 thinking 不被支持时去掉 thinkingConfig 重试", async () => {
+await test("gemini-3.8-flash 首跳发 low，400 提示 thinking 不支持时省略 thinkingConfig 重试", async () => {
     const env = createBackgroundEnv({
         apiKeyGemini: "k",
         modelGemini: "gemini-3.8-flash",
@@ -439,7 +439,9 @@ await test("Gemini 400 提示 thinking 不被支持时去掉 thinkingConfig 重�
     await clickTranslate(env.listeners, 1);
 
     assert.equal(env.state.fetchCalls.length, 2);
-    assert.ok("thinkingConfig" in env.state.fetchCalls[0].body.generationConfig);
+    assert.deepEqual(env.state.fetchCalls[0].body.generationConfig.thinkingConfig, {
+        thinkingLevel: "low",
+    });
     assert.ok(!("thinkingConfig" in env.state.fetchCalls[1].body.generationConfig));
     assert.equal(lastBanner(env.state).content, "重试成功");
 });
@@ -864,22 +866,49 @@ await test("段落去重：合法短行（Yes / $0.00 / Thanks,）保留，仅�
     );
 });
 
-await test("Gemini 3.x / 4.x 使用 thinkingLevel: minimal（不传已弃用的 thinkingBudget）", async () => {
-    for (const model of ["gemini-3.6-flash", "gemini-4-carbon"]) {
-        const env = createBackgroundEnv({
-            apiKeyGemini: "k",
-            modelGemini: model,
-        });
-        env.state.displayed.set(1, makeMessage(110, "<t@x>"));
-        env.state.visibleTexts.set(1, "Hi");
+await test("thinkingLevel 分档：支持 minimal 的模型发 minimal，3.7/3.8、3.x Pro、4.x 直接发 low", async () => {
+    const minimalModels = [
+        "gemini-3.5-flash-lite",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash",
+        "gemini-3.1-flash-lite",
+        "gemini-3-flash-preview",
+    ];
+    const lowModels = [
+        "gemini-3.8-flash",
+        "gemini-3.7-flash",
+        "gemini-3.1-pro-preview",
+        "gemini-4-carbon",
+        "gemini-4-neon",
+    ];
+    for (const [models, expected] of [
+        [minimalModels, "minimal"],
+        [lowModels, "low"],
+    ]) {
+        for (const model of models) {
+            const env = createBackgroundEnv({
+                apiKeyGemini: "k",
+                modelGemini: model,
+            });
+            env.state.displayed.set(1, makeMessage(110, `<t-${model}@x>`));
+            env.state.visibleTexts.set(1, "Hi");
 
-        await loadBackground();
-        await clickTranslate(env.listeners, 1);
+            await loadBackground();
+            await clickTranslate(env.listeners, 1);
 
-        const cfg = env.state.fetchCalls[0].body.generationConfig;
-        assert.deepEqual(cfg.thinkingConfig, { thinkingLevel: "minimal" }, model);
-        assert.ok(!("thinkingBudget" in cfg.thinkingConfig), `${model} must not send thinkingBudget`);
-        assert.equal(cfg.temperature, 0.15);
+            assert.equal(env.state.fetchCalls.length, 1, model);
+            const cfg = env.state.fetchCalls[0].body.generationConfig;
+            assert.deepEqual(
+                cfg.thinkingConfig,
+                { thinkingLevel: expected },
+                model,
+            );
+            assert.ok(
+                !("thinkingBudget" in cfg.thinkingConfig),
+                `${model} must not send thinkingBudget`,
+            );
+            assert.equal(cfg.temperature, 0.15);
+        }
     }
 });
 
@@ -899,11 +928,11 @@ await test("Gemini 未保存模型时使用默认模型 gemini-3.5-flash-lite", 
     });
 });
 
-await test("已保存的 Gemini 2.x 模型被忽略，自动回退到默认 gemini-3.5-flash-lite", async () => {
+await test("已保存的 Gemini 1.x / 2.x 模型被忽略，自动回退到默认 gemini-3.5-flash-lite", async () => {
     const env = createBackgroundEnv({
         apiKeyGemini: "k",
         modelGemini: "gemini-2.5-flash",
-        fallbackModelsGemini: ["gemini-2.5-pro", "gemini-2.0-flash"],
+        fallbackModelsGemini: ["gemini-1.5-pro", "gemini-2.0-flash"],
     });
     env.state.displayed.set(1, makeMessage(211, "<g2@x>"));
     env.state.visibleTexts.set(1, "Hi");
@@ -937,10 +966,11 @@ await test("Gemini 2.x 与 3.x 混合链：跳过 2.x，保留 3.x 备用模型"
     );
 });
 
-await test("非 3/4 系列 Gemini 模型不发送 thinkingConfig", async () => {
+await test("Gemini 1.x / 2.x 模型从回退链过滤，未知代际模型不发送 thinkingConfig", async () => {
     const env = createBackgroundEnv({
         apiKeyGemini: "k",
         modelGemini: "gemini-1.5-pro",
+        fallbackModelsGemini: ["gemini-experimental", "gemini-2.0-flash"],
     });
     env.state.displayed.set(1, makeMessage(111, "<t2@x>"));
     env.state.visibleTexts.set(1, "Hi");
@@ -948,11 +978,15 @@ await test("非 3/4 系列 Gemini 模型不发送 thinkingConfig", async () => {
     await loadBackground();
     await clickTranslate(env.listeners, 1);
 
+    assert.deepEqual(
+        env.state.fetchCalls.map((c) => c.model),
+        ["gemini-experimental"],
+    );
     const cfg = env.state.fetchCalls[0].body.generationConfig;
     assert.ok(!("thinkingConfig" in cfg));
 });
 
-await test("Gemini 3.x 返回 400 提示 thinking 不被支持时，去掉 thinkingConfig 重试成功", async () => {
+await test("thinkingLevel 两级降级：minimal 400 → low 成功", async () => {
     const env = createBackgroundEnv({
         apiKeyGemini: "k",
         modelGemini: "gemini-3.6-flash",
@@ -963,9 +997,9 @@ await test("Gemini 3.x 返回 400 提示 thinking 不被支持时，去掉 think
     env.state.fetchHandler = async () => {
         attempts++;
         if (attempts === 1) {
-            return response(400, { error: { message: "thinkingLevel is not supported for this model" } });
+            return response(400, { error: { message: "thinkingLevel minimal is not supported" } });
         }
-        return geminiOk("3.x 重试成功");
+        return geminiOk("降级 low 成功");
     };
 
     await loadBackground();
@@ -975,8 +1009,42 @@ await test("Gemini 3.x 返回 400 提示 thinking 不被支持时，去掉 think
     assert.deepEqual(env.state.fetchCalls[0].body.generationConfig.thinkingConfig, {
         thinkingLevel: "minimal",
     });
-    assert.ok(!("thinkingConfig" in env.state.fetchCalls[1].body.generationConfig));
-    assert.equal(lastBanner(env.state).content, "3.x 重试成功");
+    assert.deepEqual(env.state.fetchCalls[1].body.generationConfig.thinkingConfig, {
+        thinkingLevel: "low",
+    });
+    assert.equal(lastBanner(env.state).content, "降级 low 成功");
+});
+
+await test("thinkingLevel 两级降级：minimal 400 → low 400 → 省略 thinkingConfig 成功", async () => {
+    const env = createBackgroundEnv({
+        apiKeyGemini: "k",
+        modelGemini: "gemini-3.6-flash",
+    });
+    env.state.displayed.set(1, makeMessage(114, "<t5@x>"));
+    env.state.visibleTexts.set(1, "Hi");
+    let attempts = 0;
+    env.state.fetchHandler = async () => {
+        attempts++;
+        if (attempts <= 2) {
+            return response(400, { error: { message: "thinkingConfig is not supported" } });
+        }
+        return geminiOk("省略 thinkingConfig 成功");
+    };
+
+    await loadBackground();
+    await clickTranslate(env.listeners, 1);
+
+    assert.equal(env.state.fetchCalls.length, 3);
+    assert.deepEqual(env.state.fetchCalls[0].body.generationConfig.thinkingConfig, {
+        thinkingLevel: "minimal",
+    });
+    assert.deepEqual(env.state.fetchCalls[1].body.generationConfig.thinkingConfig, {
+        thinkingLevel: "low",
+    });
+    assert.ok(
+        !("thinkingConfig" in env.state.fetchCalls[2].body.generationConfig),
+    );
+    assert.equal(lastBanner(env.state).content, "省略 thinkingConfig 成功");
 });
 
 await test("DeepSeek 未保存模型时使用默认模型 deepseek-flash", async () => {
@@ -1230,10 +1298,15 @@ function createOptionsEnv(storageInit = {}) {
         if (urlStr.includes("generativelanguage")) {
             return response(200, {
                 models: [
+                    { name: "models/gemini-1.5-pro", supportedGenerationMethods: ["generateContent"] },
                     { name: "models/gemini-2.5-flash", supportedGenerationMethods: ["generateContent"] },
                     { name: "models/gemini-2.5-pro", supportedGenerationMethods: ["generateContent"] },
                     { name: "models/gemini-3.8-flash", supportedGenerationMethods: ["generateContent"] },
                     { name: "models/gemini-3.1-pro-preview", supportedGenerationMethods: ["generateContent"] },
+                    { name: "models/gemini-3.1-flash-image", supportedGenerationMethods: ["generateContent"] },
+                    { name: "models/gemini-3.8-flash-tts", supportedGenerationMethods: ["generateContent"] },
+                    { name: "models/gemini-3.8-live", supportedGenerationMethods: ["generateContent"] },
+                    { name: "models/gemini-nano-banana-2.1", supportedGenerationMethods: ["generateContent"] },
                     { name: "models/text-embedding-004", supportedGenerationMethods: ["embedContent"] },
                     { name: "models/imagen-3.0", supportedGenerationMethods: ["predict"] },
                 ],
@@ -1283,21 +1356,25 @@ await test("设置页初始化：回填语言/目标语言/密钥/模型，并�
     assert.equal(probe.init.headers["x-goog-api-key"], "g-key");
 });
 
-await test("设置页忽略已保存的 Gemini 2.x 模型，并从探测列表过滤 2.x", async () => {
+await test("设置页忽略已保存的 Gemini 1.x/2.x 模型，过滤非文本变体，备用晋升不重复", async () => {
     const env = createOptionsEnv({
         apiMode: "gemini",
         apiKeyGemini: "g-key",
-        modelGemini: "gemini-2.5-pro",
+        modelGemini: "gemini-1.5-pro",
         fallbackModelsGemini: ["gemini-2.5-flash", "gemini-3.1-pro-preview"],
     });
     await loadOptions();
 
     const modelOptions = env.byId.get("modelSelect").children.map((o) => o.value);
     assert.deepEqual(modelOptions, ["gemini-3.8-flash", "gemini-3.1-pro-preview"]);
+    // 旧主模型被丢弃，原备用 1（3.1-pro-preview）晋升为主模型
     assert.equal(env.byId.get("modelSelect").value, "gemini-3.1-pro-preview");
-    for (const id of ["fallbackModel1Select", "fallbackModel2Select"]) {
+    // 晋升后不再同时留在备用槽中
+    assert.equal(env.byId.get("fallbackModel1Select").value, "");
+    assert.equal(env.byId.get("fallbackModel2Select").value, "");
+    for (const id of ["modelSelect", "fallbackModel1Select", "fallbackModel2Select"]) {
         const values = env.byId.get(id).children.map((o) => o.value);
-        assert.ok(!values.some((m) => /^gemini-2/.test(m)), `${id} still offers 2.x: ${values}`);
+        assert.ok(!values.some((m) => /^gemini-[12]\b/.test(m)), `${id} still offers 1.x/2.x: ${values}`);
     }
 });
 
@@ -1538,9 +1615,13 @@ await test("manifest / package 版本一致为 1.3.0", async () => {
     assert.equal(pkg.version, "1.3.0");
 });
 
-await test("manifest 权限：新增 menus、移除 messagesModify，且含 browser_action", async () => {
+await test("manifest 权限：必须包含 messagesModify（messageDisplayScripts 依赖），且含 menus 与 browser_action", async () => {
     assert.ok(manifest.permissions.includes("menus"));
-    assert.ok(!manifest.permissions.includes("messagesModify"));
+    assert.ok(
+        manifest.permissions.includes("messagesModify"),
+        "messagesModify is required by messageDisplayScripts.register()",
+    );
+    assert.equal(manifest.browser_specific_settings.gecko.strict_min_version, "82.0");
     assert.ok(manifest.browser_action, "toolbar entry point must exist");
     assert.equal(manifest.browser_action.default_title, "__MSG_openSettingsToolbar__");
     for (const p of ["messagesRead", "storage", "tabs", "<all_urls>"]) {

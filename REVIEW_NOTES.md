@@ -23,6 +23,10 @@ to a fixed domain list would break the core OpenAI-compatible feature.
 ## Permissions
 
 - `messagesRead` – read the displayed message header and MIME body.
+- `messagesModify` – required by Thunderbird for
+  `messenger.messageDisplayScripts.register()`, which injects the translation
+  banner script into the message reading pane. The add-on never modifies
+  messages, folders or mailbox storage; no message-modifying API is called.
 - `menus` – add the "Retranslate (ignore cache)" and "Open Settings" items to
   the message display action menu.
 - `storage` – store settings, API keys and the local translation cache in
@@ -30,9 +34,9 @@ to a fixed domain list would break the core OpenAI-compatible feature.
 - `tabs` – exchange messages with the banner content script in message tabs.
 - `<all_urls>` – reach the user-configured translation endpoint (see above).
 
-`messagesModify` was removed in v1.3.0: the add-on never modifies messages.
 No `browser_action` click handler reads any page; it only opens the options
-page.
+page. `strict_min_version` is `82.0`, the first Thunderbird release with
+`messageDisplayScripts`.
 
 ## Security model
 
@@ -67,9 +71,14 @@ page.
 
 ## Notes
 
-- `messagesRead` and `messageDisplay.*` are Thunderbird-specific
-  permissions/APIs; `web-ext lint` (which uses the Firefox rule set) flags
-  them as unknown, but they are required for the add-on to work in
-  Thunderbird and are accepted by ATN.
+- `messagesRead`, `messagesModify` and `messageDisplay.*` are
+  Thunderbird-specific permissions/APIs; `web-ext lint` (which uses the
+  Firefox rule set) flags them as unknown, but they are required for the
+  add-on to work in Thunderbird and are accepted by ATN.
+- `web-ext lint` also warns about the missing
+  `browser_specific_settings.gecko.data_collection_permissions` key. That
+  field belongs to the Firefox 140+ / AMO schema; adding it to an add-on with
+  `strict_min_version` 82.0 would trigger older-version compatibility
+  warnings in Thunderbird, so it is intentionally omitted.
 - Manifest V2 is used; Thunderbird continues to accept MV2 add-ons. A
   migration to Manifest V3 is planned but not part of this submission.

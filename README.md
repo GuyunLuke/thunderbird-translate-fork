@@ -14,7 +14,7 @@
 - **防串台**：翻译邮件 A 期间切换到邮件 B，A 的译文不会贴到 B 上（仍会写入缓存，供回到 A 时秒出）
 - **安全的正文提取**：优先读取 Thunderbird 已渲染的邮件正文可见文本（自动跳过 `display:none` 等隐藏内容）；兜底使用无脚本执行、无外部请求的 `DOMParser` 提取，后台不再创建 iframe、不再调用 `doc.write()`；去重仅针对长度 ≥ 25 字符的长行（营销模板重复段落/页脚），保留 `Yes`、`$0.00`、`Thanks,` 等合法重复短行
 - **DeepSeek 专用模式**：锁定官方端点 `https://api.deepseek.com`，自动关闭思考模式（`thinking: disabled`）以获得快速响应
-- **Gemini 适配**：仅支持 Gemini 3 / 4 系列（默认 `gemini-3.5-flash-lite`，2.x 已移除：模型列表与回退链会自动过滤 `gemini-2.*`，旧设置自动回退到默认模型）。使用原生 `systemInstruction`，API 密钥通过 `x-goog-api-key` 请求头发送而非拼在 URL 中，模型列表过滤掉 embedding / imagen 等非生成模型；统一用 `thinkingLevel: "minimal"` 关闭思考（`thinkingBudget` 已弃用，接口不支持时自动去掉该字段重试）
+- **Gemini 适配**：仅支持 Gemini 3 / 4 系列（默认 `gemini-3.5-flash-lite`，1.x / 2.x 已移除：模型列表与回退链会自动过滤 `gemini-1.*` / `gemini-2.*`，旧设置自动回退到默认模型）。使用原生 `systemInstruction`，API 密钥通过 `x-goog-api-key` 请求头发送而非拼在 URL 中，模型列表过滤掉 embedding / imagen 等非生成模型及 `-image` / `-tts` / `-live` 等非文本变体；按模型能力设置 `thinkingLevel`——`flash-lite` 与 3.x 早期 flash（3 / 3.5 / 3.6）用 `"minimal"`，3.7 / 3.8、3.x Pro 与 Gemini 4 系列直接用 `"low"`（这些模型不支持 `minimal`），遇 400（含 thinking）按 `minimal → low → 省略 thinkingConfig` 两级降级重试
 - **优化后的系统提示词**：自然语言目标语言名 + `<email_content>` 边界标签 + 6 条翻译规则（禁止总结/回复/加 Markdown 外壳、保留段落与 `>` 引用、保护 URL/代码/单号/专有名词、防提示词注入）
 - **便捷的设置入口**：主工具栏按钮、邮件工具栏翻译按钮的下拉菜单（「重新翻译（忽略缓存）」「打开设置」）、首次安装自动打开设置页
 - **分层持久化**：Provider、主模型 / 备用模型、目标语言、自动显示缓存开关修改即生效；API 密钥与 Base URL 仅在「保存并测试」验证成功后写入，避免误贴错误密钥覆盖原本可用的密钥
@@ -70,11 +70,21 @@ npm run build:dev
 # 生产构建（压缩）
 npm run build:prod
 
-# 打包为 .xpi
+# 打包为 .xpi（web-ext build，跨平台，不依赖系统 zip）
 npm run build:xpi
+# 产物：web-ext-artifacts/thunderbird-translate-fork-<version>.xpi
 ```
 
-调试：构建后在 Thunderbird 中通过"加载临时附加组件"加载 `dist/manifest.json`，或直接安装打包好的 `.xpi`。
+调试：构建后在 Thunderbird 中通过"加载临时附加组件"加载 `dist/manifest.json`，或直接安装 `web-ext-artifacts/` 下打包好的 `.xpi`。
+
+## 权限说明
+
+- `messagesRead`：读取当前邮件的头信息与 MIME 正文（翻译内容来源）
+- `messagesModify`：仅用于 `messenger.messageDisplayScripts.register()` 在邮件阅读窗格注入翻译横幅脚本（Thunderbird 官方强制要求），**不会修改任何邮件本体或邮箱存储**
+- `menus`：邮件工具栏翻译按钮的下拉菜单项（重新翻译 / 打开设置）
+- `storage`：本地保存设置、API 密钥与翻译缓存
+- `tabs`：与邮件标签页中的横幅脚本通信
+- `<all_urls>`：向用户自行配置的翻译服务端点发送请求（支持任意 OpenAI 兼容地址）
 
 ## 许可证
 
