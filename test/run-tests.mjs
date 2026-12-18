@@ -865,7 +865,7 @@ await test("段落去重：合法短行（Yes / $0.00 / Thanks,）保留，仅�
 });
 
 await test("Gemini 3.x / 4.x 使用 thinkingLevel: minimal（不传已弃用的 thinkingBudget）", async () => {
-    for (const model of ["gemini-3.6-flash", "gemini-4-argon"]) {
+    for (const model of ["gemini-3.6-flash", "gemini-4-carbon"]) {
         const env = createBackgroundEnv({
             apiKeyGemini: "k",
             modelGemini: model,
@@ -883,7 +883,7 @@ await test("Gemini 3.x / 4.x 使用 thinkingLevel: minimal（不传已弃用的 
     }
 });
 
-await test("Gemini 未保存模型时使用默认模型 gemini-3.8-flash", async () => {
+await test("Gemini 未保存模型时使用默认模型 gemini-3.5-flash-lite", async () => {
     const env = createBackgroundEnv({
         apiKeyGemini: "k",
     });
@@ -893,13 +893,13 @@ await test("Gemini 未保存模型时使用默认模型 gemini-3.8-flash", async
     await loadBackground();
     await clickTranslate(env.listeners, 1);
 
-    assert.equal(env.state.fetchCalls[0].model, "gemini-3.8-flash");
+    assert.equal(env.state.fetchCalls[0].model, "gemini-3.5-flash-lite");
     assert.deepEqual(env.state.fetchCalls[0].body.generationConfig.thinkingConfig, {
         thinkingLevel: "minimal",
     });
 });
 
-await test("已保存的 Gemini 2.x 模型被忽略，自动回退到默认 gemini-3.8-flash", async () => {
+await test("已保存的 Gemini 2.x 模型被忽略，自动回退到默认 gemini-3.5-flash-lite", async () => {
     const env = createBackgroundEnv({
         apiKeyGemini: "k",
         modelGemini: "gemini-2.5-flash",
@@ -912,7 +912,7 @@ await test("已保存的 Gemini 2.x 模型被忽略，自动回退到默认 gemi
     await clickTranslate(env.listeners, 1);
 
     assert.equal(env.state.fetchCalls.length, 1);
-    assert.equal(env.state.fetchCalls[0].model, "gemini-3.8-flash");
+    assert.equal(env.state.fetchCalls[0].model, "gemini-3.5-flash-lite");
     assert.deepEqual(env.state.fetchCalls[0].body.generationConfig.thinkingConfig, {
         thinkingLevel: "minimal",
     });

@@ -11,7 +11,7 @@ const CACHE_STORAGE_KEY = "translationCache";
 const CACHE_VERSION = "v2";
 const MAX_CACHE_ENTRIES = 200;
 
-const DEFAULT_MODEL_GEMINI = "gemini-3.8-flash";
+const DEFAULT_MODEL_GEMINI = "gemini-3.5-flash-lite";
 const DEFAULT_MODEL_DEEPSEEK = "deepseek-flash";
 const DEFAULT_MODEL_OPENAI = "gpt-4o-mini";
 const DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1";
