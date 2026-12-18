@@ -12,7 +12,7 @@ const CACHE_VERSION = "v2";
 const MAX_CACHE_ENTRIES = 200;
 
 const DEFAULT_MODEL_GEMINI = "gemini-2.5-flash";
-const DEFAULT_MODEL_DEEPSEEK = "deepseek-v4-flash";
+const DEFAULT_MODEL_DEEPSEEK = "deepseek-flash";
 const DEFAULT_MODEL_OPENAI = "gpt-4o-mini";
 const DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1";
 const DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com";
@@ -171,6 +171,11 @@ if (messenger.messageDisplay.onMessageDisplayed) {
         if (tab.id === undefined || !message?.headerMessageId) {
             return;
         }
+        // Remember the request counter at entry: if the user starts a manual
+        // translation/retranslation while we are still resolving the cache, the
+        // cached banner must not overwrite the newer request's banner.
+        const seqAtStart = tabRequestSeq.get(tab.id) ?? 0;
+
         const storage = await browser.storage.local.get("autoShowCached");
         if (storage.autoShowCached === false) {
             return;
@@ -186,12 +191,16 @@ if (messenger.messageDisplay.onMessageDisplayed) {
             return;
         }
         const badge = `${await getMessage("cachedBadge")} · ${cached.model}`;
-        await sendRawBanner(tab.id, {
-            action: "showBanner",
-            content: cached.text,
-            status: "success",
-            meta: badge,
-        });
+        await sendRawBanner(
+            tab.id,
+            {
+                action: "showBanner",
+                content: cached.text,
+                status: "success",
+                meta: badge,
+            },
+            seqAtStart,
+        );
     });
 }
 
@@ -234,15 +243,26 @@ async function isStillShowingMessage(
 }
 
 // Send a payload to the banner content script. If the message display script
-// has not finished injecting yet, retry once shortly after.
+// has not finished injecting yet, retry once shortly after. When `seqAtStart`
+// is given, both the first attempt and the retry are skipped if a newer
+// translation request has started on the tab in the meantime.
 async function sendRawBanner(
     tabID: number,
     payload: Record<string, unknown>,
+    seqAtStart?: number,
 ): Promise<void> {
+    const stillCurrent = (): boolean =>
+        seqAtStart === undefined || (tabRequestSeq.get(tabID) ?? 0) === seqAtStart;
+    if (!stillCurrent()) {
+        return;
+    }
     try {
         await messenger.tabs.sendMessage(tabID, payload);
     } catch {
         await new Promise((resolve) => setTimeout(resolve, 250));
+        if (!stillCurrent()) {
+            return;
+        }
         await messenger.tabs.sendMessage(tabID, payload).catch(() => {});
     }
 }
@@ -445,18 +465,29 @@ function safeHtmlToPlainText(html: string): string {
     return deduplicateLines(joined);
 }
 
+// Only long lines (>= 25 chars) are deduplicated globally: newsletter
+// templates repeat long paragraphs/footers, while short lines such as "Yes",
+// "$0.00", "Total" or "Thanks," are legitimate repeated content and must be
+// kept. Consecutive identical lines are always collapsed.
 function deduplicateLines(text: string): string {
     const seen = new Set<string>();
     const lines: string[] = [];
+    let prevLine = "";
     for (const raw of text.split("\n")) {
         const line = raw.trim();
         if (!line) {
             lines.push("");
-        } else if (!seen.has(line)) {
-            seen.add(line);
-            lines.push(line);
-        } else {
+            prevLine = "";
+        } else if (line === prevLine) {
+            continue;
+        } else if (line.length >= 25 && seen.has(line)) {
             lines.push("");
+        } else {
+            if (line.length >= 25) {
+                seen.add(line);
+            }
+            lines.push(line);
+            prevLine = line;
         }
     }
     return lines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
@@ -517,44 +548,66 @@ async function loadCacheMap(): Promise<TranslationCacheMap> {
     return {};
 }
 
+// All cache mutations go through one promise chain so that a read-modify-write
+// of the whole map (LRU touch, insert + eviction, clear) can never interleave
+// and silently drop a concurrently written entry.
+let cacheWriteQueue: Promise<unknown> = Promise.resolve();
+function withCacheLock<T>(fn: () => Promise<T>): Promise<T> {
+    const next = cacheWriteQueue.then(fn, fn);
+    cacheWriteQueue = next.catch(() => {});
+    return next;
+}
+
 async function getCachedTranslation(key: string): Promise<CacheEntry | undefined> {
-    const cache = await loadCacheMap();
-    const entry = cache[key];
-    if (!entry) {
-        return undefined;
-    }
-    entry.updatedAt = Date.now();
-    void browser.storage.local.set({ [CACHE_STORAGE_KEY]: cache });
-    return entry;
+    return withCacheLock(async () => {
+        const cache = await loadCacheMap();
+        const entry = cache[key];
+        if (!entry) {
+            return undefined;
+        }
+        // LRU touch, throttled so repeated hits do not rewrite the map each time
+        const now = Date.now();
+        if (now - (entry.updatedAt || 0) > 60_000) {
+            entry.updatedAt = now;
+            await browser.storage.local.set({ [CACHE_STORAGE_KEY]: cache });
+        }
+        return entry;
+    });
 }
 
 async function setCachedTranslation(
     key: string,
     entry: CacheEntry,
 ): Promise<void> {
-    const cache = await loadCacheMap();
-    cache[key] = entry;
+    return withCacheLock(async () => {
+        const cache = await loadCacheMap();
+        cache[key] = entry;
 
-    const entries = Object.entries(cache);
-    if (entries.length > MAX_CACHE_ENTRIES) {
-        entries.sort((a, b) => (a[1].updatedAt || 0) - (b[1].updatedAt || 0));
-        const removeCount = entries.length - MAX_CACHE_ENTRIES;
-        for (let i = 0; i < removeCount; i++) {
-            delete cache[entries[i][0]];
+        const entries = Object.entries(cache);
+        if (entries.length > MAX_CACHE_ENTRIES) {
+            entries.sort((a, b) => (a[1].updatedAt || 0) - (b[1].updatedAt || 0));
+            const removeCount = entries.length - MAX_CACHE_ENTRIES;
+            for (let i = 0; i < removeCount; i++) {
+                delete cache[entries[i][0]];
+            }
         }
-    }
 
-    await browser.storage.local.set({ [CACHE_STORAGE_KEY]: cache });
+        await browser.storage.local.set({ [CACHE_STORAGE_KEY]: cache });
+    });
 }
 
 async function getCacheStats(): Promise<{ count: number }> {
-    const cache = await loadCacheMap();
-    return { count: Object.keys(cache).length };
+    return withCacheLock(async () => {
+        const cache = await loadCacheMap();
+        return { count: Object.keys(cache).length };
+    });
 }
 
 async function clearTranslationCache(): Promise<{ ok: boolean }> {
-    await browser.storage.local.remove(CACHE_STORAGE_KEY);
-    return { ok: true };
+    return withCacheLock(async () => {
+        await browser.storage.local.remove(CACHE_STORAGE_KEY);
+        return { ok: true };
+    });
 }
 
 async function getResolvedTargetLanguage(): Promise<string> {
@@ -788,8 +841,20 @@ async function fetchWithTimeout(
     }
 }
 
-function shouldDisableGeminiThinking(model: string): boolean {
-    return /gemini-(2\.5|3)/i.test(model);
+// Gemini 2.5 uses thinkingBudget; Gemini 3 / 4 deprecated thinkingBudget and
+// use thinkingLevel instead (sending thinkingBudget to Gemini 4 is a hard 400,
+// and to Gemini 3.x causes intermittent 400s). The two fields must not be
+// combined.
+function buildGeminiThinkingConfig(
+    model: string,
+): Record<string, unknown> | undefined {
+    if (/gemini-2\.5/i.test(model)) {
+        return { thinkingBudget: 0 };
+    }
+    if (/gemini-[34]/i.test(model)) {
+        return { thinkingLevel: "minimal" };
+    }
+    return undefined;
 }
 
 async function callGeminiSingle(
@@ -804,8 +869,11 @@ async function callGeminiSingle(
     const generationConfig: Record<string, unknown> = {
         temperature: 0.15,
     };
-    if (allowThinkingConfig && shouldDisableGeminiThinking(model)) {
-        generationConfig.thinkingConfig = { thinkingBudget: 0 };
+    const thinkingConfig = allowThinkingConfig
+        ? buildGeminiThinkingConfig(model)
+        : undefined;
+    if (thinkingConfig) {
+        generationConfig.thinkingConfig = thinkingConfig;
     }
 
     const requestBody = {

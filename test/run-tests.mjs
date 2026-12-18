@@ -4,7 +4,8 @@
 // Run with: npm test
 
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
@@ -819,7 +820,205 @@ await test("内容脚本不可用时回退到 MIME 纯文本，并做段落去�
     await clickTranslate(env.listeners, 1);
 
     const sentText = env.state.fetchCalls[0].body.contents[0].parts[0].text;
-    assert.equal(sentText, "<email_content>\n第一段\n\n重复行\n\n第二段\n</email_content>");
+    assert.equal(sentText, "<email_content>\n第一段\n\n重复行\n第二段\n</email_content>");
+});
+
+await test("段落去重：合法短行（Yes / $0.00 / Thanks,）保留，仅长行（≥25 字）全局去重", async () => {
+    const env = createBackgroundEnv({
+        apiKeyGemini: "k",
+        modelGemini: "gemini-2.5-flash",
+    });
+    const longLine = "This is a long repeated marketing paragraph line that appears twice.";
+    env.state.displayed.set(1, makeMessage(101, "<s@x>"));
+    env.state.fullMessages = new Map([
+        [
+            101,
+            {
+                parts: [
+                    {
+                        contentType: "text/plain",
+                        body: [
+                            "Yes",
+                            "$0.00",
+                            "Yes",
+                            longLine,
+                            "Total",
+                            "$0.00",
+                            longLine,
+                            "Thanks,",
+                            "Thanks,",
+                        ].join("\n"),
+                    },
+                ],
+            },
+        ],
+    ]);
+
+    await loadBackground();
+    await clickTranslate(env.listeners, 1);
+
+    const sentText = env.state.fetchCalls[0].body.contents[0].parts[0].text;
+    assert.equal(
+        sentText,
+        `<email_content>\nYes\n$0.00\nYes\n${longLine}\nTotal\n$0.00\n\nThanks,\n</email_content>`,
+    );
+});
+
+await test("Gemini 3.x / 4.x 使用 thinkingLevel: minimal（不传已弃用的 thinkingBudget）", async () => {
+    for (const model of ["gemini-3.6-flash", "gemini-4-argon"]) {
+        const env = createBackgroundEnv({
+            apiKeyGemini: "k",
+            modelGemini: model,
+        });
+        env.state.displayed.set(1, makeMessage(110, "<t@x>"));
+        env.state.visibleTexts.set(1, "Hi");
+
+        await loadBackground();
+        await clickTranslate(env.listeners, 1);
+
+        const cfg = env.state.fetchCalls[0].body.generationConfig;
+        assert.deepEqual(cfg.thinkingConfig, { thinkingLevel: "minimal" }, model);
+        assert.ok(!("thinkingBudget" in cfg.thinkingConfig), `${model} must not send thinkingBudget`);
+        assert.equal(cfg.temperature, 0.15);
+    }
+});
+
+await test("非 2.5/3/4 系列 Gemini 模型不发送 thinkingConfig", async () => {
+    const env = createBackgroundEnv({
+        apiKeyGemini: "k",
+        modelGemini: "gemini-2.0-flash",
+    });
+    env.state.displayed.set(1, makeMessage(111, "<t2@x>"));
+    env.state.visibleTexts.set(1, "Hi");
+
+    await loadBackground();
+    await clickTranslate(env.listeners, 1);
+
+    const cfg = env.state.fetchCalls[0].body.generationConfig;
+    assert.ok(!("thinkingConfig" in cfg));
+});
+
+await test("Gemini 3.x 返回 400 提示 thinking 不被支持时，去掉 thinkingConfig 重试成功", async () => {
+    const env = createBackgroundEnv({
+        apiKeyGemini: "k",
+        modelGemini: "gemini-3.6-flash",
+    });
+    env.state.displayed.set(1, makeMessage(112, "<t3@x>"));
+    env.state.visibleTexts.set(1, "Hi");
+    let attempts = 0;
+    env.state.fetchHandler = async () => {
+        attempts++;
+        if (attempts === 1) {
+            return response(400, { error: { message: "thinkingLevel is not supported for this model" } });
+        }
+        return geminiOk("3.x 重试成功");
+    };
+
+    await loadBackground();
+    await clickTranslate(env.listeners, 1);
+
+    assert.equal(env.state.fetchCalls.length, 2);
+    assert.deepEqual(env.state.fetchCalls[0].body.generationConfig.thinkingConfig, {
+        thinkingLevel: "minimal",
+    });
+    assert.ok(!("thinkingConfig" in env.state.fetchCalls[1].body.generationConfig));
+    assert.equal(lastBanner(env.state).content, "3.x 重试成功");
+});
+
+await test("DeepSeek 未保存模型时使用默认模型 deepseek-flash", async () => {
+    const env = createBackgroundEnv({
+        apiMode: "deepseek",
+        apiKeyDeepSeek: "ds-key",
+    });
+    env.state.displayed.set(1, makeMessage(113, "<t4@x>"));
+    env.state.visibleTexts.set(1, "Hi");
+
+    await loadBackground();
+    await clickTranslate(env.listeners, 1);
+
+    assert.equal(env.state.fetchCalls[0].body.model, "deepseek-flash");
+    assert.equal(env.state.fetchCalls[0].url, "https://api.deepseek.com/chat/completions");
+});
+
+await test("两封邮件并发翻译完成：缓存写入串行化，不丢失任何条目", async () => {
+    const env = createBackgroundEnv({
+        apiKeyGemini: "k",
+        modelGemini: "gemini-2.5-flash",
+    });
+    const msgA = makeMessage(120, "<conc-a@x>");
+    const msgB = makeMessage(121, "<conc-b@x>");
+    env.state.displayed.set(1, msgA);
+    env.state.displayed.set(2, msgB);
+    env.state.visibleTexts.set(1, "TEXT_A");
+    env.state.visibleTexts.set(2, "TEXT_B");
+
+    const gates = {};
+    const gatePromises = {};
+    for (const tag of ["A", "B"]) {
+        gatePromises[tag] = new Promise((resolve) => {
+            gates[tag] = resolve;
+        });
+    }
+    env.state.fetchHandler = async (call) => {
+        const text = call.body.contents[0].parts[0].text;
+        if (text.includes("TEXT_A")) {
+            await gatePromises.A;
+            return geminiOk("译文A");
+        }
+        await gatePromises.B;
+        return geminiOk("译文B");
+    };
+
+    await loadBackground();
+    const pA = clickTranslate(env.listeners, 1);
+    const pB = (async () => {
+        for (const fn of env.listeners.messageDisplayActionClicked) {
+            await fn({ id: 2 });
+        }
+    })();
+    await sleep(30);
+    gates.A();
+    gates.B();
+    await Promise.all([pA, pB]);
+    await sleep(20);
+
+    const cache = env.browser.storage.local.data.translationCache;
+    assert.equal(cache["v2::zh_CN::<conc-a@x>"]?.text, "译文A");
+    assert.equal(cache["v2::zh_CN::<conc-b@x>"]?.text, "译文B");
+});
+
+await test("自动展示缓存的 250ms 重试期间触发手动重译：旧缓存横幅不会覆盖新请求", async () => {
+    const env = createBackgroundEnv({
+        apiKeyGemini: "k",
+        modelGemini: "gemini-2.5-flash",
+        translationCache: {
+            "v2::zh_CN::<n2@x>": { text: "旧缓存译文", model: "m", updatedAt: 1 },
+        },
+    });
+    const msg = makeMessage(200, "<n2@x>");
+    env.state.displayed.set(1, msg);
+    env.state.visibleTexts.set(1, "原文");
+    env.state.failNextBanner = 1; // first auto-show banner send fails -> enters 250ms retry
+    env.state.fetchHandler = async () => geminiOk("新译文");
+
+    await loadBackground();
+    const autoShow = Promise.all(
+        env.listeners.messageDisplayed.map((fn) => fn({ id: 1 }, msg)),
+    );
+    await sleep(20); // auto-show has failed once and is sleeping before retry
+
+    // user clicks "Retranslate" while the retry is pending
+    for (const fn of env.listeners.menuClicked) {
+        await fn({ menuItemId: "retranslate-email" }, { id: 1 });
+    }
+    await autoShow;
+    await sleep(20);
+
+    const banners = env.state.sent
+        .filter((m) => m.payload.action === "showBanner")
+        .map((m) => m.payload.content);
+    assert.ok(!banners.includes("旧缓存译文"), "stale cached banner must not be shown");
+    assert.equal(banners[banners.length - 1], "新译文");
 });
 
 // ---------------------------------------------------------------------------
@@ -1055,7 +1254,7 @@ await test("切换 Provider 立即持久化 apiMode，并加载该 Provider 的�
     assert.deepEqual(modelOptions, ["deepseek-v4-flash", "deepseek-v4-pro"]);
 });
 
-await test("输入密钥后自动持久化并探测模型（无需点击保存并测试）", async () => {
+await test("输入密钥后自动探测模型但不落盘（分层持久化：密钥仅由「保存并测试」写入）", async () => {
     const env = createOptionsEnv({ apiMode: "gemini", apiKeyGemini: "" });
     await loadOptions();
     env.state.fetchCalls.length = 0;
@@ -1063,22 +1262,25 @@ await test("输入密钥后自动持久化并探测模型（无需点击保存�
     const input = env.byId.get("apiKeyInput");
     input.value = "typed-key";
     await input.dispatch("input");
+    await input.dispatch("change");
     await sleep(750);
 
-    assert.equal(env.storageLocal.data.apiKeyGemini, "typed-key");
-    assert.equal(env.storageLocal.data.apiMode, "gemini");
+    // probing still happens so the dropdown can be filled...
     const probe = env.state.fetchCalls.find((c) => c.url.includes("generativelanguage"));
     assert.ok(probe, "model list should be probed");
     assert.equal(probe.init.headers["x-goog-api-key"], "typed-key");
     const modelOptions = env.byId.get("modelSelect").children.map((o) => o.value);
     assert.deepEqual(modelOptions, ["gemini-2.5-flash", "gemini-2.5-pro"]);
+    // ...but the unverified key must not be persisted
+    assert.ok(!env.storageLocal.data.apiKeyGemini, "unverified key must not be persisted");
 });
 
-await test("修改 Base URL / 目标语言 / 自动显示缓存 / 备用模型均即时持久化", async () => {
+await test("目标语言 / 自动显示缓存 / 备用模型即时持久化，Base URL 仅由「保存并测试」落盘", async () => {
     const env = createOptionsEnv({
         apiMode: "openai",
         apiKeyOpenAI: "oa-key",
         modelOpenAI: "gpt-4o-mini",
+        baseUrl: "https://old.example/v1",
     });
     await loadOptions();
 
@@ -1086,7 +1288,7 @@ await test("修改 Base URL / 目标语言 / 自动显示缓存 / 备用模型�
     baseUrl.value = "https://relay.example/v1";
     await baseUrl.dispatch("input");
     await sleep(750);
-    assert.equal(env.storageLocal.data.baseUrl, "https://relay.example/v1");
+    assert.equal(env.storageLocal.data.baseUrl, "https://old.example/v1");
 
     const target = env.byId.get("targetSelect");
     target.value = "zh_CN";
@@ -1142,6 +1344,110 @@ await test("保存并测试：密钥无效时显示错误；有效时保存全�
     await sleep(20);
     assert.equal(env.byId.get("status").textContent, "API 密钥或端点无效，请重试。");
     assert.equal(env.storageLocal.data.apiKeyGemini, "k");
+});
+
+await test("输入错误密钥并触发 input/change 后点「保存并测试」返回 401：原可用密钥不被覆盖", async () => {
+    const env = createOptionsEnv({
+        apiMode: "gemini",
+        apiKeyGemini: "good-key",
+        modelGemini: "gemini-2.5-flash",
+    });
+    await loadOptions();
+
+    globalThis.fetch = async (url) => {
+        const urlStr = String(url);
+        if (urlStr.startsWith("_locales/")) {
+            return response(200, localeData[urlStr.split("/")[1]]);
+        }
+        return response(401, { error: { message: "API key not valid" } });
+    };
+
+    const input = env.byId.get("apiKeyInput");
+    input.value = "bad-key";
+    await input.dispatch("input");
+    await input.dispatch("change");
+    await sleep(750);
+    // blurring/typing alone must not have overwritten the stored key
+    assert.equal(env.storageLocal.data.apiKeyGemini, "good-key");
+
+    await env.byId.get("testButton").onclick();
+    await sleep(30);
+    assert.equal(env.byId.get("status").textContent, "API 密钥或端点无效，请重试。");
+    assert.equal(env.storageLocal.data.apiKeyGemini, "good-key");
+});
+
+await test("探活挂起 / 去抖未触发时切换 Provider：旧 Provider 的模型列表与密钥不污染新 Provider", async () => {
+    const env = createOptionsEnv({
+        apiMode: "gemini",
+        apiKeyGemini: "g-key",
+        apiKeyDeepSeek: "ds-key",
+        modelDeepSeek: "deepseek-v4-pro",
+        fallbackModelsDeepSeek: ["deepseek-v4-flash", ""],
+    });
+
+    let releaseGeminiProbe;
+    const geminiGate = new Promise((resolve) => {
+        releaseGeminiProbe = resolve;
+    });
+    const geminiModels = {
+        models: [
+            { name: "models/gemini-2.5-flash", supportedGenerationMethods: ["generateContent"] },
+            { name: "models/gemini-2.5-pro", supportedGenerationMethods: ["generateContent"] },
+        ],
+    };
+    const deepseekModels = {
+        data: [{ id: "deepseek-v4-flash" }, { id: "deepseek-v4-pro" }],
+    };
+    let typedGeminiCalls = 0;
+    globalThis.fetch = async (url, init = {}) => {
+        const urlStr = String(url);
+        if (urlStr.startsWith("_locales/")) {
+            return response(200, localeData[urlStr.split("/")[1]]);
+        }
+        if (urlStr.includes("generativelanguage")) {
+            const key = (init.headers || {})["x-goog-api-key"];
+            if (key === "g-key") {
+                await geminiGate;
+                return response(200, geminiModels);
+            }
+            typedGeminiCalls++;
+            return response(200, geminiModels);
+        }
+        return response(200, deepseekModels);
+    };
+
+    await loadOptions(); // initial Gemini probe hangs on geminiGate
+
+    const input = env.byId.get("apiKeyInput");
+    input.value = "typed-key";
+    await input.dispatch("input"); // schedules a 600ms probe for gemini
+
+    const modeSelect = env.byId.get("apiModeSelect");
+    modeSelect.value = "deepseek";
+    await modeSelect.dispatch("change");
+    await sleep(40);
+
+    // new provider's models are shown and its saved key is untouched
+    assert.equal(env.byId.get("apiKeyInput").value, "ds-key");
+    assert.equal(env.storageLocal.data.apiKeyDeepSeek, "ds-key");
+    assert.deepEqual(
+        env.byId.get("modelSelect").children.map((o) => o.value),
+        ["deepseek-v4-flash", "deepseek-v4-pro"],
+    );
+
+    // the pending debounce timer for the old provider was cancelled
+    await sleep(750);
+    assert.equal(typedGeminiCalls, 0, "stale debounce probe must not fire after switching provider");
+
+    // the in-flight Gemini probe now resolves: it must not overwrite the dropdown
+    releaseGeminiProbe();
+    await sleep(40);
+    assert.deepEqual(
+        env.byId.get("modelSelect").children.map((o) => o.value),
+        ["deepseek-v4-flash", "deepseek-v4-pro"],
+        "stale probe result must not pollute the new provider's dropdown",
+    );
+    assert.equal(env.storageLocal.data.apiKeyGemini, "g-key");
 });
 
 // ---------------------------------------------------------------------------
@@ -1221,6 +1527,40 @@ await test("安全约束：后台不再使用 iframe / doc.write / innerHTML 解
     // the only innerHTML use is clearing <select> elements (assigning ""), never untrusted content
     const innerHtmlUses = [...options.matchAll(/innerHTML\s*=\s*([^;]+);/g)].map((m) => m[1].trim());
     assert.ok(innerHtmlUses.every((v) => v === '""'), `unexpected innerHTML assignment: ${innerHtmlUses}`);
+});
+
+await test("打包产物 xpi：条目全部使用 POSIX 斜杠、manifest.json 位于根目录且无 dist/ 前缀", async () => {
+    const xpiPath = join(ROOT, "thunderbird-translate-fork-1.3.0.xpi");
+    if (!existsSync(xpiPath)) {
+        console.log("       (skip: xpi not built)");
+        return;
+    }
+    let names;
+    try {
+        const out = execFileSync(
+            "python",
+            [
+                "-c",
+                "import sys,zipfile;print('\\n'.join(zipfile.ZipFile(sys.argv[1]).namelist()))",
+                xpiPath,
+            ],
+            { encoding: "utf8" },
+        );
+        names = out.split(/\r?\n/).filter(Boolean);
+    } catch {
+        console.log("       (skip: python not available to inspect the zip)");
+        return;
+    }
+    assert.ok(names.length > 0);
+    assert.ok(names.includes("manifest.json"), "manifest.json must be at the archive root");
+    for (const name of names) {
+        assert.ok(!name.includes("\\"), `backslash in archive entry: ${name}`);
+        assert.ok(!name.startsWith("/") && !name.startsWith("dist/"), `unexpected prefix: ${name}`);
+        assert.ok(!name.includes(".."), `unexpected path traversal entry: ${name}`);
+    }
+    assert.ok(names.includes("src/background/background.js"));
+    assert.ok(names.includes("src/options/options.html"));
+    assert.ok(names.includes("_locales/zh_CN/messages.json"));
 });
 
 // ---------------------------------------------------------------------------

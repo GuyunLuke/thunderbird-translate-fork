@@ -91,17 +91,27 @@ function extractVisibleTextFromBody(): string {
         .replace(/\n{3,}/g, "\n\n")
         .trim();
 
+    // Only long lines (>= 25 chars) are deduplicated globally: newsletter
+    // templates repeat long paragraphs/footers, while short lines such as
+    // "Yes", "$0.00" or "Thanks," are legitimate repeated content.
     const seen = new Set<string>();
     const lines: string[] = [];
+    let prevLine = "";
     for (const raw of joined.split("\n")) {
         const line = raw.trim();
         if (!line) {
             lines.push("");
-        } else if (!seen.has(line)) {
-            seen.add(line);
-            lines.push(line);
-        } else {
+            prevLine = "";
+        } else if (line === prevLine) {
+            continue;
+        } else if (line.length >= 25 && seen.has(line)) {
             lines.push("");
+        } else {
+            if (line.length >= 25) {
+                seen.add(line);
+            }
+            lines.push(line);
+            prevLine = line;
         }
     }
     return lines.join("\n").replace(/\n{3,}/g, "\n\n").trim();

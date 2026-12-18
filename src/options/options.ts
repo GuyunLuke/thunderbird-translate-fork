@@ -80,6 +80,7 @@ const clearCacheButton = document.getElementById(
 ) as HTMLButtonElement;
 
 let statusTimer: number | undefined;
+let modelProbeTimer: number | undefined;
 
 function currentMode(): string {
     return apiModeSelect.value;
@@ -173,20 +174,6 @@ async function persistModelsForMode(mode: string): Promise<void> {
     });
 }
 
-// Connection settings (provider, key, base URL) are persisted as soon as the
-// user edits them, so a translation started without clicking "Save & Test"
-// still uses what is on screen.
-async function persistConnectionForMode(mode: string): Promise<void> {
-    const update: Record<string, unknown> = {
-        apiMode: mode,
-        [API_KEY_STORAGE_KEY[mode]]: apiKeyInput.value.trim(),
-    };
-    if (mode === "openai") {
-        update.baseUrl = baseUrlInput.value.trim();
-    }
-    await messenger.storage.local.set(update);
-}
-
 async function restoreSavedModelsForMode(mode: string): Promise<void> {
     const storage = await messenger.storage.local.get([
         MODEL_STORAGE_KEY[mode],
@@ -235,9 +222,15 @@ async function updateModeUI(): Promise<void> {
 }
 
 apiModeSelect.addEventListener("change", async () => {
-    // Only the provider selection is stored here. The key/base URL inputs still
-    // hold the previous provider's values at this point, so persisting them
-    // would overwrite the newly selected provider's saved credentials.
+    // Cancel any pending model probe from the previous provider, then persist
+    // only the provider selection. Credentials (apiKey / baseUrl) are saved
+    // exclusively by a successful "Save & Test", so an unsaved or wrong key
+    // can never overwrite the working one, and the key/base URL inputs still
+    // hold the previous provider's values at this point.
+    if (modelProbeTimer !== undefined) {
+        clearTimeout(modelProbeTimer);
+        modelProbeTimer = undefined;
+    }
     await messenger.storage.local.set({ apiMode: currentMode() });
     await updateModeUI();
     await probeModelsForCurrentMode();
@@ -261,8 +254,6 @@ autoShowCachedCheckbox.addEventListener("change", () => {
     });
 });
 
-let modelProbeTimer: number | undefined;
-
 function scheduleModelProbe(): void {
     const mode = currentMode();
     const key = apiKeyInput.value.trim();
@@ -270,11 +261,18 @@ function scheduleModelProbe(): void {
         clearTimeout(modelProbeTimer);
     }
     modelProbeTimer = window.setTimeout(async () => {
-        await persistConnectionForMode(mode);
+        if (currentMode() !== mode || apiKeyInput.value.trim() !== key) {
+            return;
+        }
         if (!key) {
             return;
         }
         const models = await fetchModelList(mode, key);
+        // The user may have switched provider or edited the key while the
+        // request was in flight: never pour one provider's models into another.
+        if (currentMode() !== mode || apiKeyInput.value.trim() !== key) {
+            return;
+        }
         if (models.length) {
             await fillAllModelDropdowns(models);
         }
@@ -282,9 +280,6 @@ function scheduleModelProbe(): void {
 }
 
 apiKeyInput.addEventListener("input", scheduleModelProbe);
-apiKeyInput.addEventListener("change", () => {
-    void persistConnectionForMode(currentMode());
-});
 baseUrlInput.addEventListener("input", scheduleModelProbe);
 
 langSelect.addEventListener("change", async () => {
@@ -301,6 +296,9 @@ async function probeModelsForCurrentMode(): Promise<void> {
         return;
     }
     const models = await fetchModelList(mode, key);
+    if (currentMode() !== mode || apiKeyInput.value.trim() !== key) {
+        return;
+    }
     if (models.length) {
         await fillAllModelDropdowns(models);
     }
