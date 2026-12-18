@@ -11,7 +11,7 @@ const CACHE_STORAGE_KEY = "translationCache";
 const CACHE_VERSION = "v2";
 const MAX_CACHE_ENTRIES = 200;
 
-const DEFAULT_MODEL_GEMINI = "gemini-2.5-flash";
+const DEFAULT_MODEL_GEMINI = "gemini-3-flash";
 const DEFAULT_MODEL_DEEPSEEK = "deepseek-flash";
 const DEFAULT_MODEL_OPENAI = "gpt-4o-mini";
 const DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1";
@@ -735,11 +735,19 @@ async function callTranslationAPI(
                 ? DEFAULT_MODEL_DEEPSEEK
                 : DEFAULT_MODEL_OPENAI;
 
-    const candidates = buildModelChain(
+    let candidates = buildModelChain(
         config.model,
         config.fallbackModels,
         defaultModel,
     );
+    if (config.apiMode === "gemini") {
+        // Gemini 2.x is no longer supported: drop such ids from the chain so
+        // legacy saved settings transparently fall back to the default model.
+        candidates = candidates.filter((m) => !isUnsupportedGeminiModel(m));
+        if (!candidates.length) {
+            candidates = [DEFAULT_MODEL_GEMINI];
+        }
+    }
 
     const attempts: string[] = [];
 
@@ -841,16 +849,16 @@ async function fetchWithTimeout(
     }
 }
 
-// Gemini 2.5 uses thinkingBudget; Gemini 3 / 4 deprecated thinkingBudget and
-// use thinkingLevel instead (sending thinkingBudget to Gemini 4 is a hard 400,
-// and to Gemini 3.x causes intermittent 400s). The two fields must not be
-// combined.
+// Gemini 2.x is no longer supported. Gemini 3 / 4 use thinkingLevel
+// (thinkingBudget is deprecated: sending it to Gemini 4 is a hard 400 and to
+// Gemini 3.x causes intermittent 400s).
+function isUnsupportedGeminiModel(model: string): boolean {
+    return /^gemini-2\b/i.test(model.trim());
+}
+
 function buildGeminiThinkingConfig(
     model: string,
 ): Record<string, unknown> | undefined {
-    if (/gemini-2\.5/i.test(model)) {
-        return { thinkingBudget: 0 };
-    }
     if (/gemini-[34]/i.test(model)) {
         return { thinkingLevel: "minimal" };
     }

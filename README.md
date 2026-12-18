@@ -14,7 +14,7 @@
 - **防串台**：翻译邮件 A 期间切换到邮件 B，A 的译文不会贴到 B 上（仍会写入缓存，供回到 A 时秒出）
 - **安全的正文提取**：优先读取 Thunderbird 已渲染的邮件正文可见文本（自动跳过 `display:none` 等隐藏内容）；兜底使用无脚本执行、无外部请求的 `DOMParser` 提取，后台不再创建 iframe、不再调用 `doc.write()`；去重仅针对长度 ≥ 25 字符的长行（营销模板重复段落/页脚），保留 `Yes`、`$0.00`、`Thanks,` 等合法重复短行
 - **DeepSeek 专用模式**：锁定官方端点 `https://api.deepseek.com`，自动关闭思考模式（`thinking: disabled`）以获得快速响应
-- **Gemini 适配**：使用原生 `systemInstruction`，API 密钥通过 `x-goog-api-key` 请求头发送而非拼在 URL 中，模型列表过滤掉 embedding / imagen 等非生成模型；按模型代际关闭思考——Gemini 2.5 用 `thinkingBudget: 0`，Gemini 3 / 4 用 `thinkingLevel: "minimal"`（`thinkingBudget` 在 3/4 已弃用，接口不支持时自动去掉该字段重试）
+- **Gemini 适配**：仅支持 Gemini 3 / 4 系列（默认 `gemini-3-flash`，2.x 已移除：模型列表与回退链会自动过滤 `gemini-2.*`，旧设置自动回退到默认模型）。使用原生 `systemInstruction`，API 密钥通过 `x-goog-api-key` 请求头发送而非拼在 URL 中，模型列表过滤掉 embedding / imagen 等非生成模型；统一用 `thinkingLevel: "minimal"` 关闭思考（`thinkingBudget` 已弃用，接口不支持时自动去掉该字段重试）
 - **优化后的系统提示词**：自然语言目标语言名 + `<email_content>` 边界标签 + 6 条翻译规则（禁止总结/回复/加 Markdown 外壳、保留段落与 `>` 引用、保护 URL/代码/单号/专有名词、防提示词注入）
 - **便捷的设置入口**：主工具栏按钮、邮件工具栏翻译按钮的下拉菜单（「重新翻译（忽略缓存）」「打开设置」）、首次安装自动打开设置页
 - **分层持久化**：Provider、主模型 / 备用模型、目标语言、自动显示缓存开关修改即生效；API 密钥与 Base URL 仅在「保存并测试」验证成功后写入，避免误贴错误密钥覆盖原本可用的密钥

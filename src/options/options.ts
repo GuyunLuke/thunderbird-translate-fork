@@ -86,6 +86,11 @@ function currentMode(): string {
     return apiModeSelect.value;
 }
 
+// Gemini 2.x models are no longer supported and are hidden from the dropdowns.
+function isUnsupportedGeminiModel(model: string): boolean {
+    return /^gemini-2\b/i.test((model || "").trim());
+}
+
 async function showStatus(key: string, color: string): Promise<void> {
     statusPar.textContent = await getMessage(key);
     statusPar.style.color = color;
@@ -180,15 +185,24 @@ async function restoreSavedModelsForMode(mode: string): Promise<void> {
         FALLBACK_MODELS_STORAGE_KEY[mode],
         "model",
     ]);
-    const savedModel: string =
+    let savedModel: string =
         storage[MODEL_STORAGE_KEY[mode]] ||
         (mode === "gemini" ? storage.model : "") ||
         "";
-    const savedFallbacks: string[] = Array.isArray(
+    let savedFallbacks: string[] = Array.isArray(
         storage[FALLBACK_MODELS_STORAGE_KEY[mode]],
     )
         ? storage[FALLBACK_MODELS_STORAGE_KEY[mode]]
         : [];
+    if (mode === "gemini") {
+        // Gemini 2.x is no longer supported; ignore legacy saved values.
+        if (isUnsupportedGeminiModel(savedModel)) {
+            savedModel = "";
+        }
+        savedFallbacks = savedFallbacks.filter(
+            (m) => !isUnsupportedGeminiModel(m),
+        );
+    }
 
     const seedModels = [savedModel, ...savedFallbacks].filter(Boolean);
     await fillAllModelDropdowns(
@@ -324,7 +338,7 @@ async function fetchModelList(mode: string, apiKey: string): Promise<string[]> {
                         m.supportedGenerationMethods.includes("generateContent"),
                 )
                 .map((m: { name?: string }) => (m.name || "").replace(/^models\//, ""))
-                .filter(Boolean);
+                .filter((name: string) => Boolean(name) && !isUnsupportedGeminiModel(name));
         }
 
         const baseUrl =
