@@ -1605,8 +1605,15 @@ await test("安全约束：后台不再使用 iframe / doc.write / innerHTML 解
 });
 
 await test("打包产物 xpi：条目全部使用 POSIX 斜杠、manifest.json 位于根目录且无 dist/ 前缀", async () => {
-    const xpiPath = join(ROOT, "thunderbird-translate-fork-1.3.0.xpi");
-    if (!existsSync(xpiPath)) {
+    const version = JSON.parse(
+        readFileSync(join(ROOT, "manifest.json"), "utf8"),
+    ).version;
+    const xpiName = `thunderbird-translate-fork-${version}.xpi`;
+    const xpiPath = [
+        join(ROOT, "web-ext-artifacts", xpiName),
+        join(ROOT, xpiName),
+    ].find((p) => existsSync(p));
+    if (!xpiPath) {
         console.log("       (skip: xpi not built)");
         return;
     }
