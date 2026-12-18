@@ -1,17 +1,17 @@
 {
     "name": "thunderbird-translate-fork",
-    "version": "1.1",
-    "description": "A translation add-on which uses the Gemini API to translate your mails in one click.",
+    "version": "1.3.0",
+    "description": "A translation add-on for your mails in one click. Supports Google Gemini, DeepSeek, and any OpenAI-compatible endpoint.",
     "scripts": {
         "clean": "rimraf dist web-ext-artifacts",
         "build:dev": "cross-env NODE_ENV=dev ts-node scripts/build.ts",
         "build:prod": "cross-env NODE_ENV=prod ts-node scripts/build.ts",
         "build:web-ext": "npm run build:prod && web-ext build --source-dir=dist --overwrite-dest -n thunderbird-translate-fork.xpi",
         "build:xpi": "npm run build:prod && cd dist && zip -oX -r ../thunderbird-translate-fork.xpi * && cd ..",
+        "test": "node test/run-tests.mjs",
         "dev": "tsc -w"
     },
     "devDependencies": {
-        "@google/genai": "^1.30.0",
         "@types/thunderbird-webext-browser": "^127.0.0",
         "cpy": "^12.1.0",
         "cpy-cli": "^6.0.0",

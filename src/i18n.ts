@@ -38,12 +38,21 @@ export async function setLanguage(lang: Lang): Promise<void> {
     await browser.storage.local.set({ language: lang });
 }
 
-export async function getMessage(key: string): Promise<string> {
+export async function getMessage(
+    key: string,
+    vars?: Record<string, string | number>,
+): Promise<string> {
     const lang = await getLanguage();
     const messages = await loadMessages(lang);
-    if (messages[key] !== undefined) {
-        return messages[key];
+    let template = messages[key];
+    if (template === undefined) {
+        const fallback = await loadMessages("zh_CN");
+        template = fallback[key] ?? key;
     }
-    const fallback = await loadMessages("zh_CN");
-    return fallback[key] ?? key;
+    if (!vars) {
+        return template;
+    }
+    return template.replace(/\{(\w+)\}/g, (_, name: string) =>
+        vars[name] !== undefined ? String(vars[name]) : `{${name}}`,
+    );
 }

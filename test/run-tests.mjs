@@ -1,0 +1,1235 @@
+// Automated tests for the add-on logic, running the real TypeScript sources
+// bundled with esbuild against mocked WebExtension APIs and a mocked fetch().
+//
+// Run with: npm test
+
+import assert from "node:assert/strict";
+import { mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
+import esbuild from "esbuild";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const ROOT = join(__dirname, "..");
+const TMP = join(__dirname, ".tmp");
+const require = createRequire(import.meta.url);
+
+const LOCALES = ["zh_CN", "en", "fr"];
+const localeData = Object.fromEntries(
+    LOCALES.map((lang) => [
+        lang,
+        JSON.parse(readFileSync(join(ROOT, "_locales", lang, "messages.json"), "utf8")),
+    ]),
+);
+
+let passed = 0;
+let failed = 0;
+const failures = [];
+
+async function test(name, fn) {
+    try {
+        await fn();
+        passed++;
+        console.log(`  ok   ${name}`);
+    } catch (err) {
+        failed++;
+        failures.push({ name, err });
+        console.log(`  FAIL ${name}\n       ${err?.stack?.split("\n").slice(0, 4).join("\n       ")}`);
+    }
+}
+
+function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// ---------------------------------------------------------------------------
+// Bundle the real sources to CommonJS for Node.
+// ---------------------------------------------------------------------------
+mkdirSync(TMP, { recursive: true });
+
+async function bundle(entry, outName) {
+    const outfile = join(TMP, outName);
+    await esbuild.build({
+        entryPoints: [join(ROOT, entry)],
+        outfile,
+        bundle: true,
+        platform: "node",
+        format: "cjs",
+        target: "node18",
+        logLevel: "silent",
+    });
+    return outfile;
+}
+
+// ---------------------------------------------------------------------------
+// WebExtension / fetch mocks
+// ---------------------------------------------------------------------------
+function makeStorage(initial = {}) {
+    const data = { ...initial };
+    const changeListeners = [];
+    const api = {
+        data,
+        async get(keys) {
+            if (keys === undefined || keys === null) return { ...data };
+            if (typeof keys === "string") {
+                return keys in data ? { [keys]: data[keys] } : {};
+            }
+            if (Array.isArray(keys)) {
+                const out = {};
+                for (const k of keys) {
+                    if (k in data) out[k] = data[k];
+                }
+                return out;
+            }
+            const out = {};
+            for (const [k, def] of Object.entries(keys)) {
+                out[k] = k in data ? data[k] : def;
+            }
+            return out;
+        },
+        async set(obj) {
+            const changes = {};
+            for (const [k, v] of Object.entries(obj)) {
+                changes[k] = { oldValue: data[k], newValue: v };
+                data[k] = v;
+            }
+            for (const l of changeListeners) l(changes, "local");
+        },
+        async remove(key) {
+            const keys = Array.isArray(key) ? key : [key];
+            const changes = {};
+            for (const k of keys) {
+                changes[k] = { oldValue: data[k] };
+                delete data[k];
+            }
+            for (const l of changeListeners) l(changes, "local");
+        },
+    };
+    return { api, changeListeners };
+}
+
+function response(status, body) {
+    const text = typeof body === "string" ? body : JSON.stringify(body);
+    return {
+        ok: status >= 200 && status < 300,
+        status,
+        async text() {
+            return text;
+        },
+        async json() {
+            return JSON.parse(text);
+        },
+    };
+}
+
+function geminiOk(text) {
+    return response(200, { candidates: [{ content: { parts: [{ text }] } }] });
+}
+
+function openaiOk(text) {
+    return response(200, { choices: [{ message: { content: text } }] });
+}
+
+function modelFromRequest(url, init) {
+    try {
+        const body = JSON.parse(init.body);
+        if (body.model) return body.model;
+    } catch {
+        // Gemini puts the model in the URL.
+    }
+    const m = /\/models\/([^:]+):generateContent/.exec(url);
+    return m ? decodeURIComponent(m[1]) : "unknown";
+}
+
+function createBackgroundEnv(storageInit = {}, opts = {}) {
+    const { api: storageLocal, changeListeners } = makeStorage(storageInit);
+
+    const state = {
+        displayed: new Map(), // tabId -> MessageHeader
+        visibleTexts: new Map(), // tabId -> string
+        sent: [], // { tabId, payload }
+        fetchCalls: [], // { url, init, headers, body }
+        menusCreated: [],
+        menusRemoved: [],
+        optionsOpened: 0,
+        failNextBanner: 0,
+        fetchHandler: opts.fetchHandler || null,
+    };
+
+    const listeners = {
+        installed: [],
+        runtimeMessage: [],
+        messageDisplayActionClicked: [],
+        messageDisplayed: [],
+        menuClicked: [],
+        browserActionClicked: [],
+    };
+
+    const menus = {
+        async remove(id) {
+            state.menusRemoved.push(id);
+        },
+        create(props) {
+            state.menusCreated.push(props);
+        },
+        onClicked: { addListener: (fn) => listeners.menuClicked.push(fn) },
+    };
+
+    const messenger = {
+        menus,
+        browserAction: {
+            onClicked: { addListener: (fn) => listeners.browserActionClicked.push(fn) },
+        },
+        messageDisplayAction: {
+            onClicked: { addListener: (fn) => listeners.messageDisplayActionClicked.push(fn) },
+        },
+        messageDisplay: {
+            async getDisplayedMessage(tabId) {
+                return state.displayed.get(tabId) ?? null;
+            },
+            onMessageDisplayed: {
+                addListener: (fn) => listeners.messageDisplayed.push(fn),
+            },
+        },
+        tabs: {
+            async sendMessage(tabId, payload) {
+                if (payload?.action === "extractVisibleText") {
+                    const text = state.visibleTexts.get(tabId);
+                    if (text === undefined) throw new Error("Could not establish connection");
+                    return { text };
+                }
+                if (payload?.action === "showBanner" && state.failNextBanner > 0) {
+                    state.failNextBanner--;
+                    throw new Error("Could not establish connection. Receiving end does not exist.");
+                }
+                state.sent.push({ tabId, payload });
+                return undefined;
+            },
+        },
+        messages: {
+            async getFull(id) {
+                return state.fullMessages?.get(id) ?? { parts: [] };
+            },
+        },
+    };
+
+    const browser = {
+        runtime: {
+            getURL: (p) => p.replace(/^\//, ""),
+            openOptionsPage: async () => {
+                state.optionsOpened++;
+            },
+            onInstalled: { addListener: (fn) => listeners.installed.push(fn) },
+            onMessage: { addListener: (fn) => listeners.runtimeMessage.push(fn) },
+        },
+        storage: {
+            local: storageLocal,
+            onChanged: { addListener: (fn) => changeListeners.push(fn) },
+        },
+    };
+
+    globalThis.browser = browser;
+    globalThis.messenger = messenger;
+
+    globalThis.fetch = async (url, init = {}) => {
+        const urlStr = String(url);
+        if (urlStr.startsWith("_locales/")) {
+            const lang = urlStr.split("/")[1];
+            return response(200, localeData[lang]);
+        }
+        const headers = init.headers || {};
+        const body = init.body ? JSON.parse(init.body) : undefined;
+        const call = { url: urlStr, init, headers, body, model: modelFromRequest(urlStr, init) };
+        state.fetchCalls.push(call);
+        if (state.fetchHandler) {
+            return state.fetchHandler(call, state);
+        }
+        return /generativelanguage/.test(urlStr)
+            ? geminiOk("默认译文")
+            : openaiOk("默认译文");
+    };
+
+    return { browser, messenger, state, listeners };
+}
+
+async function loadBackground() {
+    const outfile = await bundle("src/background/background.ts", "background.cjs");
+    delete require.cache[require.resolve(outfile)];
+    require(outfile);
+    await sleep(20); // let the async setup (menus) settle
+}
+
+function makeMessage(id, headerMessageId) {
+    return { id, headerMessageId };
+}
+
+function lastBanner(state) {
+    const banners = state.sent.filter((m) => m.payload.action === "showBanner");
+    return banners[banners.length - 1]?.payload;
+}
+
+function sentActions(state) {
+    return state.sent.map((m) => m.payload.action);
+}
+
+async function clickTranslate(listeners, tabId) {
+    for (const fn of listeners.messageDisplayActionClicked) {
+        await fn({ id: tabId });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Background tests
+// ---------------------------------------------------------------------------
+console.log("\nbackground.ts");
+
+await test("Gemini 503 立即回退到备用模型 1 并展示结果与缓存", async () => {
+    const env = createBackgroundEnv({
+        apiKeyGemini: "k",
+        modelGemini: "gemini-2.5-flash",
+        fallbackModelsGemini: ["gemini-2.5-flash-lite", "gemini-2.5-pro"],
+    });
+    env.state.displayed.set(1, makeMessage(10, "<a@x>"));
+    env.state.visibleTexts.set(1, "Hello team");
+    env.state.fetchHandler = async (call) => {
+        if (call.model === "gemini-2.5-flash") {
+            return response(503, { error: { message: "The model is overloaded." } });
+        }
+        return geminiOk(`译文来自${call.model}`);
+    };
+
+    await loadBackground();
+    await clickTranslate(env.listeners, 1);
+
+    assert.deepEqual(
+        env.state.fetchCalls.map((c) => c.model),
+        ["gemini-2.5-flash", "gemini-2.5-flash-lite"],
+    );
+    const banner = lastBanner(env.state);
+    assert.equal(banner.status, "success");
+    assert.equal(banner.content, "译文来自gemini-2.5-flash-lite");
+    assert.equal(banner.meta, "gemini-2.5-flash-lite");
+
+    // progress messages: translating primary, then falling back
+    const loadings = env.state.sent
+        .filter((m) => m.payload.action === "showLoading")
+        .map((m) => m.payload.content);
+    assert.ok(loadings.some((t) => t.includes("gemini-2.5-flash") && t.includes("正在使用")));
+    assert.ok(loadings.some((t) => t.includes("已立即切换至 gemini-2.5-flash-lite")));
+
+    const cache = env.browser.storage.local.data.translationCache;
+    const keys = Object.keys(cache);
+    assert.equal(keys.length, 1);
+    assert.match(keys[0], /^v2::zh_CN::<a@x>$/);
+    assert.equal(cache[keys[0]].model, "gemini-2.5-flash-lite");
+});
+
+await test("三级回退链：主模型 503 → 备用 1 429 → 备用 2 成功", async () => {
+    const env = createBackgroundEnv({
+        apiKeyGemini: "k",
+        modelGemini: "m1",
+        fallbackModelsGemini: ["m2", "m3"],
+    });
+    env.state.displayed.set(1, makeMessage(11, "<b@x>"));
+    env.state.visibleTexts.set(1, "Hi");
+    env.state.fetchHandler = async (call) => {
+        if (call.model === "m1") return response(503, { error: "overloaded" });
+        if (call.model === "m2") return response(429, { error: "quota" });
+        return geminiOk("最终译文");
+    };
+
+    await loadBackground();
+    await clickTranslate(env.listeners, 1);
+
+    assert.deepEqual(env.state.fetchCalls.map((c) => c.model), ["m1", "m2", "m3"]);
+    assert.equal(lastBanner(env.state).content, "最终译文");
+    assert.equal(lastBanner(env.state).meta, "m3");
+});
+
+await test("全部模型失败时列出每个模型的失败原因", async () => {
+    const env = createBackgroundEnv({
+        apiKeyGemini: "k",
+        modelGemini: "m1",
+        fallbackModelsGemini: ["m2"],
+    });
+    env.state.displayed.set(1, makeMessage(12, "<c@x>"));
+    env.state.visibleTexts.set(1, "Hi");
+    env.state.fetchHandler = async () => response(503, { error: "overloaded" });
+
+    await loadBackground();
+    await clickTranslate(env.listeners, 1);
+
+    assert.equal(env.state.fetchCalls.length, 2);
+    const banner = lastBanner(env.state);
+    assert.equal(banner.status, "error");
+    assert.ok(banner.content.includes("所有已配置模型均翻译失败"));
+    assert.ok(banner.content.includes("m1: HTTP 503"));
+    assert.ok(banner.content.includes("m2: HTTP 503"));
+    // no cache entry on failure
+    assert.equal(env.state.fetchCalls.length, 2);
+    assert.equal(env.browser.storage.local.data.translationCache, undefined);
+});
+
+await test("401 不触发回退，并显示本地化简短错误（不泄露原始响应体）", async () => {
+    const env = createBackgroundEnv({
+        apiKeyGemini: "bad-key",
+        modelGemini: "m1",
+        fallbackModelsGemini: ["m2"],
+    });
+    env.state.displayed.set(1, makeMessage(13, "<d@x>"));
+    env.state.visibleTexts.set(1, "Hi");
+    env.state.fetchHandler = async () =>
+        response(401, { error: { message: "API key not valid. SECRET_DETAIL" } });
+
+    await loadBackground();
+    await clickTranslate(env.listeners, 1);
+
+    assert.equal(env.state.fetchCalls.length, 1);
+    const banner = lastBanner(env.state);
+    assert.equal(banner.status, "error");
+    assert.ok(banner.content.includes("翻译失败（m1：HTTP 401）"));
+    assert.ok(!banner.content.includes("SECRET_DETAIL"));
+});
+
+await test("Gemini 请求：systemInstruction + x-goog-api-key 头 + 关闭 thinking + 边界标签", async () => {
+    const env = createBackgroundEnv({
+        apiKeyGemini: "secret-key",
+        modelGemini: "gemini-2.5-flash",
+    });
+    env.state.displayed.set(1, makeMessage(14, "<e@x>"));
+    env.state.visibleTexts.set(1, "Please translate me");
+
+    await loadBackground();
+    await clickTranslate(env.listeners, 1);
+
+    const call = env.state.fetchCalls[0];
+    assert.ok(!call.url.includes("key="), "API key must not be in the URL");
+    assert.equal(call.headers["x-goog-api-key"], "secret-key");
+    assert.ok(call.body.systemInstruction.parts[0].text.includes("Simplified Chinese (简体中文)"));
+    assert.ok(call.body.systemInstruction.parts[0].text.includes("<email_content>"));
+    assert.equal(
+        call.body.contents[0].parts[0].text,
+        "<email_content>\nPlease translate me\n</email_content>",
+    );
+    assert.deepEqual(call.body.generationConfig, {
+        temperature: 0.15,
+        thinkingConfig: { thinkingBudget: 0 },
+    });
+});
+
+await test("Gemini 400 提示 thinking 不被支持时去掉 thinkingConfig 重试", async () => {
+    const env = createBackgroundEnv({
+        apiKeyGemini: "k",
+        modelGemini: "gemini-2.5-flash",
+    });
+    env.state.displayed.set(1, makeMessage(15, "<f@x>"));
+    env.state.visibleTexts.set(1, "Hi");
+    let attempts = 0;
+    env.state.fetchHandler = async (call) => {
+        attempts++;
+        if (attempts === 1) {
+            return response(400, { error: { message: "thinkingConfig is not supported" } });
+        }
+        return geminiOk("重试成功");
+    };
+
+    await loadBackground();
+    await clickTranslate(env.listeners, 1);
+
+    assert.equal(env.state.fetchCalls.length, 2);
+    assert.ok("thinkingConfig" in env.state.fetchCalls[0].body.generationConfig);
+    assert.ok(!("thinkingConfig" in env.state.fetchCalls[1].body.generationConfig));
+    assert.equal(lastBanner(env.state).content, "重试成功");
+});
+
+await test("Gemini 过滤 thought 片段并剥离 Markdown 代码围栏", async () => {
+    const env = createBackgroundEnv({
+        apiKeyGemini: "k",
+        modelGemini: "gemini-2.5-flash",
+    });
+    env.state.displayed.set(1, makeMessage(16, "<g@x>"));
+    env.state.visibleTexts.set(1, "Hi");
+    env.state.fetchHandler = async () =>
+        response(200, {
+            candidates: [
+                {
+                    content: {
+                        parts: [
+                            { text: "internal reasoning", thought: true },
+                            { text: "```text\n最终译文\n```" },
+                        ],
+                    },
+                },
+            ],
+        });
+
+    await loadBackground();
+    await clickTranslate(env.listeners, 1);
+
+    assert.equal(lastBanner(env.state).content, "最终译文");
+});
+
+await test("DeepSeek 模式：固定官方端点、关闭 thinking、OpenAI 兼容消息结构", async () => {
+    const env = createBackgroundEnv({
+        apiMode: "deepseek",
+        apiKeyDeepSeek: "ds-key",
+        modelDeepSeek: "deepseek-v4-flash",
+        baseUrl: "https://evil.example/v1", // must be ignored in deepseek mode
+    });
+    env.state.displayed.set(1, makeMessage(17, "<h@x>"));
+    env.state.visibleTexts.set(1, "Hello");
+
+    await loadBackground();
+    await clickTranslate(env.listeners, 1);
+
+    const call = env.state.fetchCalls[0];
+    assert.equal(call.url, "https://api.deepseek.com/chat/completions");
+    assert.equal(call.headers.Authorization, "Bearer ds-key");
+    assert.equal(call.body.model, "deepseek-v4-flash");
+    assert.deepEqual(call.body.thinking, { type: "disabled" });
+    assert.equal(call.body.messages[0].role, "system");
+    assert.equal(call.body.messages[1].role, "user");
+    assert.equal(call.body.messages[1].content, "<email_content>\nHello\n</email_content>");
+    assert.equal(lastBanner(env.state).content, "默认译文");
+});
+
+await test("OpenAI 兼容模式：使用自定义 Base URL 并去掉尾部斜杠", async () => {
+    const env = createBackgroundEnv({
+        apiMode: "openai",
+        apiKeyOpenAI: "oa-key",
+        modelOpenAI: "gpt-4o-mini",
+        baseUrl: "https://my-relay.example/v1///",
+    });
+    env.state.displayed.set(1, makeMessage(18, "<i@x>"));
+    env.state.visibleTexts.set(1, "Hello");
+
+    await loadBackground();
+    await clickTranslate(env.listeners, 1);
+
+    const call = env.state.fetchCalls[0];
+    assert.equal(call.url, "https://my-relay.example/v1/chat/completions");
+    assert.equal(call.headers.Authorization, "Bearer oa-key");
+    assert.equal(call.body.model, "gpt-4o-mini");
+    assert.ok(!("thinking" in call.body));
+});
+
+await test("缓存命中：第二次点击不调用 API，横幅标记已缓存", async () => {
+    const env = createBackgroundEnv({
+        apiKeyGemini: "k",
+        modelGemini: "gemini-2.5-flash",
+    });
+    env.state.displayed.set(1, makeMessage(20, "<j@x>"));
+    env.state.visibleTexts.set(1, "Hello");
+    env.state.fetchHandler = async () => geminiOk("缓存译文");
+
+    await loadBackground();
+    await clickTranslate(env.listeners, 1);
+    assert.equal(env.state.fetchCalls.length, 1);
+    assert.equal(lastBanner(env.state).meta, "gemini-2.5-flash");
+
+    env.state.sent.length = 0;
+    await clickTranslate(env.listeners, 1);
+    assert.equal(env.state.fetchCalls.length, 1, "cache hit must not call the API");
+    const banner = lastBanner(env.state);
+    assert.equal(banner.content, "缓存译文");
+    assert.equal(banner.meta, "已缓存 · gemini-2.5-flash");
+    assert.ok(!sentActions(env.state).includes("showLoading"));
+});
+
+await test("不同目标语言使用不同缓存键，互不复用", async () => {
+    const env = createBackgroundEnv({
+        apiKeyGemini: "k",
+        modelGemini: "gemini-2.5-flash",
+        targetLang: "en",
+    });
+    env.state.displayed.set(1, makeMessage(21, "<k@x>"));
+    env.state.visibleTexts.set(1, "Hello");
+    env.state.fetchHandler = async () => geminiOk("英文译文");
+
+    await loadBackground();
+    await clickTranslate(env.listeners, 1);
+    assert.equal(env.state.fetchCalls.length, 1);
+
+    // switch target language to French: must miss cache and call the API again
+    await env.browser.storage.local.set({ targetLang: "fr" });
+    env.state.fetchHandler = async () => geminiOk("法文译文");
+    await clickTranslate(env.listeners, 1);
+    assert.equal(env.state.fetchCalls.length, 2);
+    assert.ok(env.state.fetchCalls[1].body.systemInstruction.parts[0].text.includes("French (Français)"));
+    assert.equal(lastBanner(env.state).content, "法文译文");
+    const keys = Object.keys(env.browser.storage.local.data.translationCache).sort();
+    assert.deepEqual(keys, ["v2::en::<k@x>", "v2::fr::<k@x>"]);
+});
+
+await test("右键「重新翻译」忽略缓存并覆盖缓存条目", async () => {
+    const env = createBackgroundEnv({
+        apiKeyGemini: "k",
+        modelGemini: "gemini-2.5-flash",
+    });
+    env.state.displayed.set(1, makeMessage(22, "<l@x>"));
+    env.state.visibleTexts.set(1, "Hello");
+    env.state.fetchHandler = async () => geminiOk("第一版");
+    await loadBackground();
+    await clickTranslate(env.listeners, 1);
+
+    env.state.fetchHandler = async () => geminiOk("第二版");
+    for (const fn of env.listeners.menuClicked) {
+        await fn({ menuItemId: "retranslate-email" }, { id: 1 });
+    }
+
+    assert.equal(env.state.fetchCalls.length, 2);
+    assert.equal(lastBanner(env.state).content, "第二版");
+    const cache = env.browser.storage.local.data.translationCache;
+    assert.equal(cache["v2::zh_CN::<l@x>"].text, "第二版");
+});
+
+await test("翻译邮件 A 期间切到邮件 B：A 的译文不会贴到 B 上，但仍写入缓存", async () => {
+    const env = createBackgroundEnv({
+        apiKeyGemini: "k",
+        modelGemini: "gemini-2.5-flash",
+    });
+    const msgA = makeMessage(30, "<a-race@x>");
+    const msgB = makeMessage(31, "<b-race@x>");
+    env.state.displayed.set(1, msgA);
+    env.state.visibleTexts.set(1, "原文");
+
+    let resolveA;
+    const gateA = new Promise((resolve) => {
+        resolveA = resolve;
+    });
+    let firstCall = true;
+    env.state.fetchHandler = async () => {
+        if (firstCall) {
+            firstCall = false;
+            await gateA;
+            return geminiOk("A的译文");
+        }
+        return geminiOk("B的译文");
+    };
+
+    await loadBackground();
+    const pendingA = clickTranslate(env.listeners, 1); // starts A, blocks on gateA
+    await sleep(30);
+
+    // user switches to B and clicks translate
+    env.state.displayed.set(1, msgB);
+    await clickTranslate(env.listeners, 1);
+    assert.equal(lastBanner(env.state).content, "B的译文");
+
+    env.state.sent.length = 0;
+    resolveA();
+    await pendingA;
+    await sleep(20);
+
+    const leaked = env.state.sent.filter(
+        (m) => m.payload.action === "showBanner" && String(m.payload.content).includes("A的译文"),
+    );
+    assert.equal(leaked.length, 0, "stale translation for A must not be shown on tab 1");
+    const cache = env.browser.storage.local.data.translationCache;
+    assert.equal(cache["v2::zh_CN::<a-race@x>"]?.text, "A的译文");
+    assert.equal(cache["v2::zh_CN::<b-race@x>"]?.text, "B的译文");
+});
+
+await test("内容脚本尚未注入时，横幅消息延迟重试一次", async () => {
+    const env = createBackgroundEnv({
+        apiKeyGemini: "k",
+        modelGemini: "gemini-2.5-flash",
+    });
+    env.state.displayed.set(1, makeMessage(40, "<m@x>"));
+    env.state.visibleTexts.set(1, "Hello");
+    env.state.failNextBanner = 1;
+
+    await loadBackground();
+    await clickTranslate(env.listeners, 1);
+
+    const banners = env.state.sent.filter((m) => m.payload.action === "showBanner");
+    assert.equal(banners.length, 1);
+    assert.equal(banners[0].payload.content, "默认译文");
+});
+
+await test("打开已缓存的邮件自动显示译文；关闭开关后不再自动显示", async () => {
+    const env = createBackgroundEnv({
+        apiKeyGemini: "k",
+        translationCache: {
+            "v2::zh_CN::<n@x>": { text: "已缓存译文", model: "gemini-2.5-flash", updatedAt: 1 },
+        },
+    });
+    env.state.displayed.set(1, makeMessage(50, "<n@x>"));
+
+    await loadBackground();
+    for (const fn of env.listeners.messageDisplayed) {
+        await fn({ id: 1 }, makeMessage(50, "<n@x>"));
+    }
+    assert.equal(lastBanner(env.state)?.content, "已缓存译文");
+    assert.equal(lastBanner(env.state)?.meta, "已缓存 · gemini-2.5-flash");
+
+    env.state.sent.length = 0;
+    await env.browser.storage.local.set({ autoShowCached: false });
+    for (const fn of env.listeners.messageDisplayed) {
+        await fn({ id: 1 }, makeMessage(50, "<n@x>"));
+    }
+    assert.equal(env.state.sent.length, 0);
+});
+
+await test("切换标签页后，旧邮件的缓存不会自动贴到当前邮件", async () => {
+    const env = createBackgroundEnv({
+        apiKeyGemini: "k",
+        translationCache: {
+            "v2::zh_CN::<old@x>": { text: "旧邮件译文", model: "m", updatedAt: 1 },
+        },
+    });
+    env.state.displayed.set(1, makeMessage(60, "<new@x>")); // tab now shows another message
+
+    await loadBackground();
+    for (const fn of env.listeners.messageDisplayed) {
+        await fn({ id: 1 }, makeMessage(59, "<old@x>"));
+    }
+    assert.equal(env.state.sent.length, 0);
+});
+
+await test("缓存超过 200 条时淘汰最久未使用的条目", async () => {
+    const cache = {};
+    for (let i = 0; i < 200; i++) {
+        cache[`v2::zh_CN::<old-${i}@x>`] = {
+            text: `old ${i}`,
+            model: "m",
+            updatedAt: 1000 + i,
+        };
+    }
+    const env = createBackgroundEnv({
+        apiKeyGemini: "k",
+        modelGemini: "gemini-2.5-flash",
+        translationCache: cache,
+    });
+    env.state.displayed.set(1, makeMessage(70, "<fresh@x>"));
+    env.state.visibleTexts.set(1, "Hello");
+
+    await loadBackground();
+    await clickTranslate(env.listeners, 1);
+
+    const after = env.browser.storage.local.data.translationCache;
+    const keys = Object.keys(after);
+    assert.equal(keys.length, 200);
+    assert.ok(keys.includes("v2::zh_CN::<fresh@x>"));
+    assert.ok(!keys.includes("v2::zh_CN::<old-0@x>"), "oldest entry should be evicted");
+});
+
+await test("设置页消息：getCacheStats / clearCache / openOptionsPage", async () => {
+    const env = createBackgroundEnv({
+        translationCache: {
+            "v2::zh_CN::<a@x>": { text: "t", model: "m", updatedAt: 1 },
+            "v2::en::<b@x>": { text: "t", model: "m", updatedAt: 1 },
+        },
+    });
+    await loadBackground();
+    const listener = env.listeners.runtimeMessage[0];
+
+    const stats = await listener({ action: "getCacheStats" }, {});
+    assert.deepEqual(stats, { count: 2 });
+
+    const cleared = await listener({ action: "clearCache" }, {});
+    assert.deepEqual(cleared, { ok: true });
+    const statsAfter = await listener({ action: "getCacheStats" }, {});
+    assert.deepEqual(statsAfter, { count: 0 });
+
+    listener({ action: "openOptionsPage" }, {});
+    await sleep(5);
+    assert.equal(env.state.optionsOpened, 1);
+});
+
+await test("主工具栏按钮与右键菜单：直达设置页 / 触发重新翻译", async () => {
+    const env = createBackgroundEnv({
+        apiKeyGemini: "k",
+        modelGemini: "gemini-2.5-flash",
+    });
+    env.state.displayed.set(1, makeMessage(80, "<p@x>"));
+    env.state.visibleTexts.set(1, "Hello");
+
+    await loadBackground();
+
+    assert.equal(env.state.menusCreated.length, 2);
+    const ids = env.state.menusCreated.map((m) => m.id).sort();
+    assert.deepEqual(ids, ["open-translate-settings", "retranslate-email"]);
+    assert.ok(env.state.menusCreated.every((m) => m.contexts.includes("message_display_action")));
+
+    for (const fn of env.listeners.browserActionClicked) {
+        await fn({ id: 1 });
+    }
+    assert.equal(env.state.optionsOpened, 1);
+
+    for (const fn of env.listeners.menuClicked) {
+        await fn({ menuItemId: "open-translate-settings" }, { id: 1 });
+    }
+    assert.equal(env.state.optionsOpened, 2);
+
+    for (const fn of env.listeners.menuClicked) {
+        await fn({ menuItemId: "retranslate-email" }, { id: 1 });
+    }
+    assert.equal(env.state.fetchCalls.length, 1);
+
+    // install event opens the options page
+    for (const fn of env.listeners.installed) {
+        await fn({ reason: "install" });
+    }
+    assert.equal(env.state.optionsOpened, 3);
+});
+
+await test("未设置 API 密钥时给出本地化提示，不发起网络请求", async () => {
+    const env = createBackgroundEnv({});
+    env.state.displayed.set(1, makeMessage(90, "<q@x>"));
+    env.state.visibleTexts.set(1, "Hello");
+
+    await loadBackground();
+    await clickTranslate(env.listeners, 1);
+
+    assert.equal(env.state.fetchCalls.length, 0);
+    const banner = lastBanner(env.state);
+    assert.equal(banner.status, "error");
+    assert.ok(banner.content.includes("未设置 API 密钥"));
+});
+
+await test("内容脚本不可用时回退到 MIME 纯文本，并做段落去重", async () => {
+    const env = createBackgroundEnv({
+        apiKeyGemini: "k",
+        modelGemini: "gemini-2.5-flash",
+    });
+    env.state.displayed.set(1, makeMessage(100, "<r@x>"));
+    // no visibleTexts entry -> extractVisibleText throws -> fallback path
+    env.state.fullMessages = new Map([
+        [
+            100,
+            {
+                parts: [
+                    {
+                        contentType: "multipart/alternative",
+                        parts: [
+                            {
+                                contentType: "text/plain",
+                                body: "第一段\n\n重复行\n重复行\n第二段",
+                            },
+                        ],
+                    },
+                ],
+            },
+        ],
+    ]);
+
+    await loadBackground();
+    await clickTranslate(env.listeners, 1);
+
+    const sentText = env.state.fetchCalls[0].body.contents[0].parts[0].text;
+    assert.equal(sentText, "<email_content>\n第一段\n\n重复行\n\n第二段\n</email_content>");
+});
+
+// ---------------------------------------------------------------------------
+// Options page tests (minimal DOM shim)
+// ---------------------------------------------------------------------------
+console.log("\noptions.ts");
+
+class FakeElement {
+    constructor(tag, id = "") {
+        this.tagName = tag.toUpperCase();
+        this.id = id;
+        this.children = [];
+        this.attributes = {};
+        this._value = undefined;
+        this.textContent = "";
+        this.placeholder = "";
+        this.checked = false;
+        this.style = {};
+        this.className = "";
+        this.listeners = {};
+        this.onclick = null;
+        this.classList = { contains: () => false };
+    }
+    get value() {
+        return this._value === undefined ? "" : this._value;
+    }
+    set value(v) {
+        this._value = String(v);
+    }
+    set innerHTML(v) {
+        if (v === "") {
+            this.children = [];
+            this._value = undefined;
+        }
+    }
+    get innerHTML() {
+        return "";
+    }
+    appendChild(child) {
+        this.children.push(child);
+        return child;
+    }
+    getAttribute(name) {
+        return this.attributes[name] ?? null;
+    }
+    setAttribute(name, value) {
+        this.attributes[name] = String(value);
+    }
+    addEventListener(type, fn) {
+        (this.listeners[type] ||= []).push(fn);
+    }
+    async dispatch(type) {
+        for (const fn of this.listeners[type] || []) {
+            await fn({ target: this, preventDefault() {} });
+        }
+    }
+}
+
+function createOptionsEnv(storageInit = {}) {
+    const { api: storageLocal } = makeStorage(storageInit);
+    const byId = new Map();
+    const i18nEls = [];
+    const placeholderEls = [];
+
+    const mk = (tag, id) => {
+        const el = new FakeElement(tag, id);
+        if (id) byId.set(id, el);
+        return el;
+    };
+
+    const selectIds = [
+        "langSelect",
+        "targetSelect",
+        "apiModeSelect",
+        "modelSelect",
+        "fallbackModel1Select",
+        "fallbackModel2Select",
+    ];
+    for (const id of selectIds) mk("select", id);
+    mk("input", "apiKeyInput");
+    mk("label", "apiKeyLabel");
+    mk("div", "baseUrlRow");
+    mk("input", "baseUrlInput");
+    mk("p", "status");
+    mk("button", "testButton");
+    mk("input", "autoShowCachedCheckbox");
+    mk("span", "cacheCountLabel");
+    mk("button", "clearCacheButton");
+
+    // model selects start with the "none" option (as populated at runtime)
+    byId.get("apiModeSelect").value = "gemini";
+
+    // data-i18n elements
+    for (const key of ["settingsTitle", "language", "targetLanguage", "apiProvider", "model"]) {
+        const el = new FakeElement("span");
+        el.setAttribute("data-i18n", key);
+        i18nEls.push(el);
+    }
+    const ph = new FakeElement("input");
+    ph.setAttribute("data-i18n-placeholder", "apiKeyPlaceholder");
+    placeholderEls.push(ph);
+
+    const document = {
+        getElementById: (id) => byId.get(id) ?? null,
+        querySelectorAll: (sel) => {
+            if (sel === "[data-i18n]") return i18nEls;
+            if (sel === "[data-i18n-placeholder]") return placeholderEls;
+            return [];
+        },
+        createElement: (tag) => new FakeElement(tag),
+    };
+
+    const state = {
+        cacheCount: 0,
+        sentMessages: [],
+        fetchCalls: [],
+        cleared: 0,
+    };
+
+    const browser = {
+        runtime: {
+            getURL: (p) => p.replace(/^\//, ""),
+            async sendMessage(msg) {
+                state.sentMessages.push(msg);
+                if (msg.action === "getCacheStats") return { count: state.cacheCount };
+                if (msg.action === "clearCache") {
+                    state.cleared++;
+                    state.cacheCount = 0;
+                    return { ok: true };
+                }
+                return undefined;
+            },
+        },
+        storage: {
+            local: storageLocal,
+            onChanged: { addListener: () => {} },
+        },
+    };
+    const messenger = {
+        storage: { local: storageLocal },
+    };
+
+    globalThis.document = document;
+    globalThis.window = { setTimeout: (fn, ms) => setTimeout(fn, ms) };
+    globalThis.browser = browser;
+    globalThis.messenger = messenger;
+
+    globalThis.fetch = async (url, init = {}) => {
+        const urlStr = String(url);
+        if (urlStr.startsWith("_locales/")) {
+            const lang = urlStr.split("/")[1];
+            return response(200, localeData[lang]);
+        }
+        state.fetchCalls.push({ url: urlStr, init });
+        if (urlStr.includes("generativelanguage")) {
+            return response(200, {
+                models: [
+                    { name: "models/gemini-2.5-flash", supportedGenerationMethods: ["generateContent"] },
+                    { name: "models/gemini-2.5-pro", supportedGenerationMethods: ["generateContent"] },
+                    { name: "models/text-embedding-004", supportedGenerationMethods: ["embedContent"] },
+                    { name: "models/imagen-3.0", supportedGenerationMethods: ["predict"] },
+                ],
+            });
+        }
+        return response(200, {
+            data: [{ id: "deepseek-v4-flash" }, { id: "deepseek-v4-pro" }],
+        });
+    };
+
+    return { byId, state, storageLocal, i18nEls, placeholderEls };
+}
+
+async function loadOptions() {
+    const outfile = await bundle("src/options/options.ts", "options.cjs");
+    delete require.cache[require.resolve(outfile)];
+    require(outfile);
+    await sleep(30);
+}
+
+await test("设置页初始化：回填语言/目标语言/密钥/模型，并本地化文案", async () => {
+    const env = createOptionsEnv({
+        language: "en",
+        targetLang: "fr",
+        apiMode: "gemini",
+        apiKeyGemini: "g-key",
+        modelGemini: "gemini-2.5-pro",
+        fallbackModelsGemini: ["gemini-2.5-flash", ""],
+    });
+    await loadOptions();
+
+    assert.equal(env.byId.get("langSelect").value, "en");
+    assert.equal(env.byId.get("targetSelect").value, "fr");
+    assert.equal(env.byId.get("apiKeyInput").value, "g-key");
+    assert.equal(env.byId.get("modelSelect").value, "gemini-2.5-pro");
+    assert.equal(env.byId.get("fallbackModel1Select").value, "gemini-2.5-flash");
+    assert.equal(env.byId.get("fallbackModel2Select").value, "");
+    assert.equal(env.i18nEls[0].textContent, "Thunderbird Translate Fork Settings");
+    assert.equal(env.placeholderEls[0].placeholder, "Enter your API key");
+
+    // probe filtered out non-generative models (embedding / imagen)
+    const modelOptions = env.byId.get("modelSelect").children.map((o) => o.value);
+    assert.deepEqual(modelOptions, ["gemini-2.5-flash", "gemini-2.5-pro"]);
+    // probe uses the header, not ?key=
+    const probe = env.state.fetchCalls[0];
+    assert.ok(!probe.url.includes("key="));
+    assert.equal(probe.init.headers["x-goog-api-key"], "g-key");
+});
+
+await test("切换 Provider 立即持久化 apiMode，并加载该 Provider 的密钥与模型", async () => {
+    const env = createOptionsEnv({
+        apiMode: "gemini",
+        apiKeyGemini: "g-key",
+        apiKeyDeepSeek: "ds-key",
+        modelDeepSeek: "deepseek-v4-pro",
+        fallbackModelsDeepSeek: ["deepseek-v4-flash", ""],
+    });
+    await loadOptions();
+
+    const modeSelect = env.byId.get("apiModeSelect");
+    modeSelect.value = "deepseek";
+    await modeSelect.dispatch("change");
+    await sleep(30);
+
+    // persisted without pressing "Save & Test"
+    assert.equal(env.storageLocal.data.apiMode, "deepseek");
+    // switching providers must not overwrite the newly selected provider's key
+    assert.equal(env.storageLocal.data.apiKeyDeepSeek, "ds-key");
+    assert.equal(env.storageLocal.data.apiKeyGemini, "g-key");
+    assert.equal(env.byId.get("apiKeyInput").value, "ds-key");
+    assert.equal(env.byId.get("modelSelect").value, "deepseek-v4-pro");
+    assert.equal(env.byId.get("baseUrlRow").style.display, "none");
+    const modelOptions = env.byId.get("modelSelect").children.map((o) => o.value);
+    assert.deepEqual(modelOptions, ["deepseek-v4-flash", "deepseek-v4-pro"]);
+});
+
+await test("输入密钥后自动持久化并探测模型（无需点击保存并测试）", async () => {
+    const env = createOptionsEnv({ apiMode: "gemini", apiKeyGemini: "" });
+    await loadOptions();
+    env.state.fetchCalls.length = 0;
+
+    const input = env.byId.get("apiKeyInput");
+    input.value = "typed-key";
+    await input.dispatch("input");
+    await sleep(750);
+
+    assert.equal(env.storageLocal.data.apiKeyGemini, "typed-key");
+    assert.equal(env.storageLocal.data.apiMode, "gemini");
+    const probe = env.state.fetchCalls.find((c) => c.url.includes("generativelanguage"));
+    assert.ok(probe, "model list should be probed");
+    assert.equal(probe.init.headers["x-goog-api-key"], "typed-key");
+    const modelOptions = env.byId.get("modelSelect").children.map((o) => o.value);
+    assert.deepEqual(modelOptions, ["gemini-2.5-flash", "gemini-2.5-pro"]);
+});
+
+await test("修改 Base URL / 目标语言 / 自动显示缓存 / 备用模型均即时持久化", async () => {
+    const env = createOptionsEnv({
+        apiMode: "openai",
+        apiKeyOpenAI: "oa-key",
+        modelOpenAI: "gpt-4o-mini",
+    });
+    await loadOptions();
+
+    const baseUrl = env.byId.get("baseUrlInput");
+    baseUrl.value = "https://relay.example/v1";
+    await baseUrl.dispatch("input");
+    await sleep(750);
+    assert.equal(env.storageLocal.data.baseUrl, "https://relay.example/v1");
+
+    const target = env.byId.get("targetSelect");
+    target.value = "zh_CN";
+    await target.dispatch("change");
+    assert.equal(env.storageLocal.data.targetLang, "zh_CN");
+
+    const checkbox = env.byId.get("autoShowCachedCheckbox");
+    checkbox.checked = false;
+    await checkbox.dispatch("change");
+    assert.equal(env.storageLocal.data.autoShowCached, false);
+
+    const fb2 = env.byId.get("fallbackModel2Select");
+    fb2.value = "gpt-4o";
+    await fb2.dispatch("change");
+    assert.deepEqual(env.storageLocal.data.fallbackModelsOpenAI, ["", "gpt-4o"]);
+});
+
+await test("清空缓存按钮：通知后台清空并刷新计数", async () => {
+    const env = createOptionsEnv({ apiMode: "gemini", apiKeyGemini: "g-key" });
+    env.state.cacheCount = 5;
+    await loadOptions();
+    await sleep(20);
+    assert.equal(env.byId.get("cacheCountLabel").textContent, "当前已缓存 5 封邮件");
+
+    await env.byId.get("clearCacheButton").onclick();
+    await sleep(20);
+    assert.equal(env.state.cleared, 1);
+    assert.equal(env.byId.get("cacheCountLabel").textContent, "当前已缓存 0 封邮件");
+    assert.equal(env.byId.get("status").textContent, "已清空翻译缓存。");
+});
+
+await test("保存并测试：密钥无效时显示错误；有效时保存全部设置", async () => {
+    const env = createOptionsEnv({ apiMode: "gemini", apiKeyGemini: "" });
+    await loadOptions();
+
+    const input = env.byId.get("apiKeyInput");
+    input.value = "k";
+    await env.byId.get("testButton").onclick();
+    await sleep(20);
+    assert.equal(env.byId.get("status").textContent, "设置保存成功！");
+    assert.equal(env.storageLocal.data.apiKeyGemini, "k");
+    assert.equal(env.storageLocal.data.apiMode, "gemini");
+
+    // invalid key -> error status, settings untouched
+    globalThis.fetch = async (url) => {
+        if (String(url).startsWith("_locales/")) {
+            return response(200, localeData[String(url).split("/")[1]]);
+        }
+        return response(401, { error: "bad key" });
+    };
+    input.value = "bad";
+    await env.byId.get("testButton").onclick();
+    await sleep(20);
+    assert.equal(env.byId.get("status").textContent, "API 密钥或端点无效，请重试。");
+    assert.equal(env.storageLocal.data.apiKeyGemini, "k");
+});
+
+// ---------------------------------------------------------------------------
+// Static checks: manifest, locales, security invariants
+// ---------------------------------------------------------------------------
+console.log("\nstatic checks");
+
+const manifest = JSON.parse(readFileSync(join(ROOT, "manifest.json"), "utf8"));
+const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
+
+await test("manifest / package 版本一致为 1.3.0", async () => {
+    assert.equal(manifest.version, "1.3.0");
+    assert.equal(pkg.version, "1.3.0");
+});
+
+await test("manifest 权限：新增 menus、移除 messagesModify，且含 browser_action", async () => {
+    assert.ok(manifest.permissions.includes("menus"));
+    assert.ok(!manifest.permissions.includes("messagesModify"));
+    assert.ok(manifest.browser_action, "toolbar entry point must exist");
+    assert.equal(manifest.browser_action.default_title, "__MSG_openSettingsToolbar__");
+    for (const p of ["messagesRead", "storage", "tabs", "<all_urls>"]) {
+        assert.ok(manifest.permissions.includes(p));
+    }
+});
+
+await test("manifest 引用的 __MSG_* 键在三语 locale 中均存在", async () => {
+    const text = JSON.stringify(manifest);
+    const refs = [...text.matchAll(/__MSG_(\w+)__/g)].map((m) => m[1]);
+    assert.ok(refs.length >= 3);
+    for (const lang of LOCALES) {
+        for (const key of refs) {
+            assert.ok(localeData[lang][key]?.message, `${lang} missing ${key}`);
+        }
+    }
+});
+
+await test("三语 locale 键集合完全一致", async () => {
+    const base = Object.keys(localeData.zh_CN).sort();
+    for (const lang of LOCALES) {
+        assert.deepEqual(Object.keys(localeData[lang]).sort(), base, `${lang} keys differ`);
+    }
+});
+
+await test("源码中使用的所有 getMessage 键在三语 locale 中均存在", async () => {
+    const srcDir = join(ROOT, "src");
+    const files = [];
+    const walk = (dir) => {
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+            const p = join(dir, entry.name);
+            if (entry.isDirectory()) walk(p);
+            else if (entry.name.endsWith(".ts")) files.push(p);
+        }
+    };
+    walk(srcDir);
+
+    const keys = new Set();
+    for (const file of files) {
+        const src = readFileSync(file, "utf8");
+        for (const m of src.matchAll(/getMessage\(\s*"([^"]+)"/g)) keys.add(m[1]);
+    }
+    assert.ok(keys.size > 10);
+    for (const lang of LOCALES) {
+        for (const key of keys) {
+            assert.ok(localeData[lang][key]?.message, `${lang} missing key ${key}`);
+        }
+    }
+});
+
+await test("安全约束：后台不再使用 iframe / doc.write / innerHTML 解析邮件内容", async () => {
+    const stripComments = (src) =>
+        src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+    const bg = stripComments(readFileSync(join(ROOT, "src/background/background.ts"), "utf8"));
+    assert.ok(!/doc\.write|createElement\(["']iframe|innerHTML/.test(bg));
+    const banner = readFileSync(join(ROOT, "src/banner/banner.ts"), "utf8");
+    assert.ok(!/innerHTML/.test(banner), "banner must build DOM with createElement/textContent only");
+    const options = readFileSync(join(ROOT, "src/options/options.ts"), "utf8");
+    // the only innerHTML use is clearing <select> elements (assigning ""), never untrusted content
+    const innerHtmlUses = [...options.matchAll(/innerHTML\s*=\s*([^;]+);/g)].map((m) => m[1].trim());
+    assert.ok(innerHtmlUses.every((v) => v === '""'), `unexpected innerHTML assignment: ${innerHtmlUses}`);
+});
+
+// ---------------------------------------------------------------------------
+rmSync(TMP, { recursive: true, force: true });
+
+console.log(`\n${passed} passed, ${failed} failed`);
+if (failed > 0) {
+    for (const f of failures) {
+        console.log(`\n--- ${f.name} ---\n${f.err?.stack || f.err}`);
+    }
+    process.exit(1);
+}
