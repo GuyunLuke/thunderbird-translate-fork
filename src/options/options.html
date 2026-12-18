@@ -49,8 +49,9 @@
 
 	<div class="fetch-models-row">
 		<button id="fetchModelsButton" type="button" class="secondary-btn" data-i18n="fetchModels">Fetch model list</button>
+		<button id="clearModelCacheButton" type="button" class="secondary-btn" data-i18n="clearModelCacheButton">Clear model cache</button>
 	</div>
-	<p class="hint" data-i18n="fetchModelsHint">Requests the model list with the API key (and Base URL) entered above. No settings are saved.</p>
+	<p class="hint" data-i18n="fetchModelsHint">Fetches the model list using the API key (and Base URL) above. If credentials match the saved ones, the local model cache is updated automatically; new credentials still require "Save &amp; Test".</p>
 
 	<label for="modelSelect" data-i18n="model">Model</label>
 	<select id="modelSelect"></select>

@@ -477,7 +477,7 @@ await test("DeepSeek 模式：固定官方端点、关闭 thinking、OpenAI 兼�
     const env = createBackgroundEnv({
         apiMode: "deepseek",
         apiKeyDeepSeek: "ds-key",
-        modelDeepSeek: "deepseek-v4-flash",
+        modelDeepSeek: "deepseek-flash",
         baseUrl: "https://evil.example/v1", // must be ignored in deepseek mode
     });
     env.state.displayed.set(1, makeMessage(17, "<h@x>"));
@@ -489,7 +489,7 @@ await test("DeepSeek 模式：固定官方端点、关闭 thinking、OpenAI 兼�
     const call = env.state.fetchCalls[0];
     assert.equal(call.url, "https://api.deepseek.com/chat/completions");
     assert.equal(call.headers.Authorization, "Bearer ds-key");
-    assert.equal(call.body.model, "deepseek-v4-flash");
+    assert.equal(call.body.model, "deepseek-flash");
     assert.deepEqual(call.body.thinking, { type: "disabled" });
     assert.equal(call.body.messages[0].role, "system");
     assert.equal(call.body.messages[1].role, "user");
@@ -1333,6 +1333,7 @@ function createOptionsEnv(storageInit = {}) {
     mk("p", "status");
     mk("button", "testButton");
     mk("button", "fetchModelsButton");
+    mk("button", "clearModelCacheButton");
     mk("input", "autoShowCachedCheckbox");
     mk("span", "cacheCountLabel");
     mk("button", "clearCacheButton");
@@ -1435,7 +1436,7 @@ function createOptionsEnv(storageInit = {}) {
             });
         }
         return response(200, {
-            data: [{ id: "deepseek-v4-flash" }, { id: "deepseek-v4-pro" }],
+            data: [{ id: "deepseek-flash" }, { id: "deepseek-v4-pro" }],
         });
     };
 
@@ -1539,7 +1540,7 @@ await test("切换 Provider 立即持久化 apiMode，并加载该 Provider 的�
         apiKeyGemini: "g-key",
         apiKeyDeepSeek: "ds-key",
         modelDeepSeek: "deepseek-v4-pro",
-        fallbackModelsDeepSeek: ["deepseek-v4-flash", ""],
+        fallbackModelsDeepSeek: ["deepseek-flash", ""],
     });
     await loadOptions();
 
@@ -1555,12 +1556,12 @@ await test("切换 Provider 立即持久化 apiMode，并加载该 Provider 的�
     assert.equal(env.storageLocal.data.apiKeyGemini, "g-key");
     assert.equal(env.byId.get("apiKeyInput").value, "ds-key");
     assert.equal(env.byId.get("modelSelect").value, "deepseek-v4-pro");
-    assert.equal(env.byId.get("fallbackModel1Select").value, "deepseek-v4-flash");
+    assert.equal(env.byId.get("fallbackModel1Select").value, "deepseek-flash");
     assert.equal(env.byId.get("baseUrlRow").style.display, "none");
     assert.equal(env.state.fetchCalls.length, 0, "switching providers must not auto-fetch models");
     assert.deepEqual(
         env.byId.get("modelSelect").children.map((o) => o.value),
-        ["deepseek-v4-pro", "deepseek-v4-flash"],
+        ["deepseek-v4-pro", "deepseek-flash"],
     );
 });
 
@@ -1629,7 +1630,7 @@ await test("DeepSeek 未保存备用模型时默认备用为空；获取列表�
     const deepseekCall = env.state.fetchCalls.find((c) => c.url.includes("api.deepseek.com"));
     assert.ok(deepseekCall, "fetching models must call the DeepSeek endpoint");
     assert.equal(deepseekCall.init.headers.Authorization, "Bearer ds-key");
-    assert.equal(env.byId.get("modelSelect").value, "deepseek-v4-flash");
+    assert.equal(env.byId.get("modelSelect").value, "deepseek-flash");
     // 关键：未配置备用模型时两个备用下拉框保持“无（不回退）”
     assert.equal(env.byId.get("fallbackModel1Select").value, "");
     assert.equal(env.byId.get("fallbackModel2Select").value, "");
@@ -1638,9 +1639,267 @@ await test("DeepSeek 未保存备用模型时默认备用为空；获取列表�
     await env.byId.get("testButton").onclick();
     assert.equal(env.state.testCalls.length, 1);
     assert.deepEqual(env.state.testCalls[0].config.fallbackModels, []);
-    assert.equal(env.state.testCalls[0].config.model, "deepseek-v4-flash");
-    assert.equal(env.byId.get("status").textContent, "测试通过，设置已保存（deepseek-v4-flash）。");
+    assert.equal(env.state.testCalls[0].config.model, "deepseek-flash");
+    assert.equal(env.byId.get("status").textContent, "测试通过，设置已保存（deepseek-flash）。");
     assert.equal(env.storageLocal.data.apiKeyDeepSeek, "ds-key");
+});
+
+await test("获取列表严格对账：旧 DeepSeek 退役模型被清除并持久化，Gemini 配置不受影响", async () => {
+    const env = createOptionsEnv({
+        apiMode: "deepseek",
+        apiKeyDeepSeek: "ds-key",
+        modelDeepSeek: "deepseek-v4-flash",
+        fallbackModelsDeepSeek: ["deepseek-v4-flash", ""],
+        modelGemini: "gemini-3.5-flash-lite",
+        fallbackModelsGemini: ["gemini-3.8-flash", ""],
+    });
+    globalThis.fetch = async (url) => {
+        const urlStr = String(url);
+        if (urlStr.startsWith("_locales/")) {
+            return response(200, localeData[urlStr.split("/")[1]]);
+        }
+        return response(200, {
+            data: [{ id: "deepseek-flash" }, { id: "deepseek-v4-pro" }],
+        });
+    };
+    await loadOptions();
+
+    await env.byId.get("fetchModelsButton").onclick();
+
+    // 下拉框只保留最新列表，旧值不再通过 unshift 回插
+    assert.deepEqual(
+        env.byId.get("modelSelect").children.map((o) => o.value),
+        ["deepseek-flash", "deepseek-v4-pro"],
+    );
+    assert.equal(env.byId.get("modelSelect").value, "deepseek-flash");
+    assert.equal(env.byId.get("fallbackModel1Select").value, "");
+    assert.equal(env.byId.get("fallbackModel2Select").value, "");
+    // 凭据与已保存一致 → 对账结果与列表缓存立即持久化
+    assert.equal(env.storageLocal.data.modelDeepSeek, "deepseek-flash");
+    assert.deepEqual(env.storageLocal.data.fallbackModelsDeepSeek, ["", ""]);
+    assert.deepEqual(env.storageLocal.data.modelListCache.deepseek, [
+        "deepseek-flash",
+        "deepseek-v4-pro",
+    ]);
+    // 其他 provider 的已保存模型与密钥不受影响
+    assert.equal(env.storageLocal.data.modelGemini, "gemini-3.5-flash-lite");
+    assert.deepEqual(env.storageLocal.data.fallbackModelsGemini, [
+        "gemini-3.8-flash",
+        "",
+    ]);
+    assert.equal(env.storageLocal.data.apiKeyDeepSeek, "ds-key");
+});
+
+await test("获取列表严格对账：保留仍有效的备用槽，剔除失效项", async () => {
+    const env = createOptionsEnv({
+        apiMode: "gemini",
+        apiKeyGemini: "g-key",
+        modelGemini: "gemini-3.5-flash-lite",
+        fallbackModelsGemini: ["gemini-3.8-flash", "gemini-old-retired"],
+    });
+    globalThis.fetch = async (url) => {
+        const urlStr = String(url);
+        if (urlStr.startsWith("_locales/")) {
+            return response(200, localeData[urlStr.split("/")[1]]);
+        }
+        return response(200, {
+            models: [
+                {
+                    name: "models/gemini-3.5-flash-lite",
+                    supportedGenerationMethods: ["generateContent"],
+                },
+                {
+                    name: "models/gemini-3.8-flash",
+                    supportedGenerationMethods: ["generateContent"],
+                },
+                {
+                    name: "models/gemini-3.6-flash",
+                    supportedGenerationMethods: ["generateContent"],
+                },
+            ],
+        });
+    };
+    await loadOptions();
+    await env.byId.get("fetchModelsButton").onclick();
+
+    assert.equal(env.byId.get("modelSelect").value, "gemini-3.5-flash-lite");
+    assert.equal(env.byId.get("fallbackModel1Select").value, "gemini-3.8-flash");
+    assert.equal(env.byId.get("fallbackModel2Select").value, "");
+    assert.deepEqual(
+        env.byId.get("fallbackModel2Select").children.map((o) => o.value),
+        ["", "gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash"],
+    );
+    // 下拉不含失效旧值
+    assert.ok(
+        !env.byId.get("modelSelect").children.some(
+            (o) => o.value === "gemini-old-retired",
+        ),
+    );
+    assert.deepEqual(env.storageLocal.data.fallbackModelsGemini, [
+        "gemini-3.8-flash",
+        "",
+    ]);
+    assert.deepEqual(env.storageLocal.data.modelListCache.gemini, [
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+    ]);
+});
+
+await test("获取列表严格对账：备用槽 1 失效、备用槽 2 有效时前移至备用槽 1", async () => {
+    const env = createOptionsEnv({
+        apiMode: "gemini",
+        apiKeyGemini: "g-key",
+        modelGemini: "gemini-3.5-flash-lite",
+        fallbackModelsGemini: ["gemini-old-retired", "gemini-3.8-flash"],
+    });
+    globalThis.fetch = async (url) => {
+        const urlStr = String(url);
+        if (urlStr.startsWith("_locales/")) {
+            return response(200, localeData[urlStr.split("/")[1]]);
+        }
+        return response(200, {
+            models: [
+                {
+                    name: "models/gemini-3.5-flash-lite",
+                    supportedGenerationMethods: ["generateContent"],
+                },
+                {
+                    name: "models/gemini-3.8-flash",
+                    supportedGenerationMethods: ["generateContent"],
+                },
+            ],
+        });
+    };
+    await loadOptions();
+    await env.byId.get("fetchModelsButton").onclick();
+
+    assert.equal(env.byId.get("modelSelect").value, "gemini-3.5-flash-lite");
+    assert.equal(env.byId.get("fallbackModel1Select").value, "gemini-3.8-flash");
+    assert.equal(env.byId.get("fallbackModel2Select").value, "");
+    assert.deepEqual(env.storageLocal.data.fallbackModelsGemini, [
+        "gemini-3.8-flash",
+        "",
+    ]);
+});
+
+await test("未保存的新密钥/端点拉取列表：仅更新页面下拉，不覆写已保存模型", async () => {
+    const env = createOptionsEnv({
+        apiMode: "openai",
+        apiKeyOpenAI: "key-a",
+        modelOpenAI: "model-a",
+        fallbackModelsOpenAI: ["", ""],
+        baseUrl: "https://a.example/v1",
+    });
+    globalThis.fetch = async (url) => {
+        const urlStr = String(url);
+        if (urlStr.startsWith("_locales/")) {
+            return response(200, localeData[urlStr.split("/")[1]]);
+        }
+        return response(200, { data: [{ id: "model-b" }] });
+    };
+    await loadOptions();
+
+    const input = env.byId.get("apiKeyInput");
+    input.value = "key-b";
+    const baseUrl = env.byId.get("baseUrlInput");
+    baseUrl.value = "https://b.example/v1";
+    await env.byId.get("fetchModelsButton").onclick();
+
+    // 页面下拉显示新端点的列表
+    assert.equal(env.byId.get("modelSelect").value, "model-b");
+    assert.deepEqual(
+        env.byId.get("modelSelect").children.map((o) => o.value),
+        ["model-b"],
+    );
+    // storage 里已保存的模型与候选缓存均未被覆写
+    assert.equal(env.storageLocal.data.modelOpenAI, "model-a");
+    assert.deepEqual(env.storageLocal.data.fallbackModelsOpenAI, ["", ""]);
+    assert.equal(env.storageLocal.data.modelListCache, undefined);
+    assert.equal(env.storageLocal.data.baseUrl, "https://a.example/v1");
+    assert.equal(env.storageLocal.data.apiKeyOpenAI, "key-a");
+});
+
+await test("清除模型缓存：仅清当前 Provider 的列表缓存与模型槽，密钥/Base URL/其他 Provider 不变", async () => {
+    const env = createOptionsEnv({
+        apiMode: "deepseek",
+        apiKeyDeepSeek: "ds-key",
+        apiKeyGemini: "g-key",
+        apiKeyOpenAI: "oa-key",
+        baseUrl: "https://relay.example/v1",
+        modelDeepSeek: "deepseek-flash",
+        fallbackModelsDeepSeek: ["deepseek-v4-pro", ""],
+        modelGemini: "gemini-3.5-flash-lite",
+        fallbackModelsGemini: ["gemini-3.8-flash", ""],
+        modelOpenAI: "gpt-4o-mini",
+        fallbackModelsOpenAI: ["", ""],
+        modelListCache: {
+            gemini: ["gemini-3.5-flash-lite", "gemini-3.8-flash"],
+            deepseek: ["deepseek-flash", "deepseek-v4-pro"],
+            openai: ["gpt-4o-mini"],
+        },
+    });
+    await loadOptions();
+    await env.byId.get("clearModelCacheButton").onclick();
+
+    // 当前 Provider（DeepSeek）的模型缓存与模型槽被清空
+    assert.equal(env.storageLocal.data.modelDeepSeek, undefined);
+    assert.equal(env.storageLocal.data.fallbackModelsDeepSeek, undefined);
+    assert.deepEqual(env.storageLocal.data.modelListCache, {
+        gemini: ["gemini-3.5-flash-lite", "gemini-3.8-flash"],
+        openai: ["gpt-4o-mini"],
+    });
+    assert.deepEqual(
+        env.byId.get("modelSelect").children.map((o) => o.value),
+        [],
+    );
+    assert.equal(env.byId.get("modelSelect").value, "");
+    assert.equal(env.byId.get("fallbackModel1Select").value, "");
+    assert.equal(env.byId.get("fallbackModel2Select").value, "");
+    // 密钥、Base URL 与其他 Provider 的模型全部保留
+    assert.equal(env.storageLocal.data.apiKeyDeepSeek, "ds-key");
+    assert.equal(env.storageLocal.data.apiKeyGemini, "g-key");
+    assert.equal(env.storageLocal.data.apiKeyOpenAI, "oa-key");
+    assert.equal(env.storageLocal.data.baseUrl, "https://relay.example/v1");
+    assert.equal(env.storageLocal.data.modelGemini, "gemini-3.5-flash-lite");
+    assert.deepEqual(env.storageLocal.data.fallbackModelsGemini, [
+        "gemini-3.8-flash",
+        "",
+    ]);
+    assert.equal(env.storageLocal.data.modelOpenAI, "gpt-4o-mini");
+    assert.equal(
+        env.byId.get("status").textContent,
+        "已清除当前提供商的本地模型缓存，请重新获取模型列表。",
+    );
+});
+
+await test("清除模型缓存后直接点击保存并测试：阻止请求并提示 selectModelFirst", async () => {
+    const env = createOptionsEnv({
+        language: "zh_CN",
+        apiMode: "deepseek",
+        apiKeyDeepSeek: "ds-key",
+        modelDeepSeek: "deepseek-flash",
+        fallbackModelsDeepSeek: ["deepseek-v4-pro", ""],
+        modelListCache: { deepseek: ["deepseek-flash", "deepseek-v4-pro"] },
+    });
+    await loadOptions();
+    await env.byId.get("clearModelCacheButton").onclick();
+    assert.equal(env.byId.get("modelSelect").value, "");
+
+    const fetchBefore = env.state.fetchCalls.length;
+    const sentBefore = env.state.sentMessages.length;
+    await env.byId.get("testButton").onclick();
+
+    // 不发送 testModels、不发任何请求、不写 storage
+    assert.equal(env.state.testCalls.length, 0);
+    assert.equal(env.state.fetchCalls.length, fetchBefore);
+    assert.equal(env.state.sentMessages.length, sentBefore);
+    assert.equal(
+        env.byId.get("status").textContent,
+        "请先点击「获取模型列表」并选择主模型。",
+    );
+    assert.equal(env.storageLocal.data.apiKeyDeepSeek, "ds-key");
+    assert.equal(env.storageLocal.data.modelDeepSeek, undefined);
 });
 
 await test("目标语言 / 自动显示缓存 / 备用模型即时持久化，Base URL 仅由「保存并测试」落盘", async () => {
@@ -1652,12 +1911,6 @@ await test("目标语言 / 自动显示缓存 / 备用模型即时持久化，Ba
     });
     await loadOptions();
 
-    const baseUrl = env.byId.get("baseUrlInput");
-    baseUrl.value = "https://relay.example/v1";
-    await baseUrl.dispatch("input");
-    await sleep(750);
-    assert.equal(env.storageLocal.data.baseUrl, "https://old.example/v1");
-
     const target = env.byId.get("targetSelect");
     target.value = "zh_CN";
     await target.dispatch("change");
@@ -1668,9 +1921,25 @@ await test("目标语言 / 自动显示缓存 / 备用模型即时持久化，Ba
     await checkbox.dispatch("change");
     assert.equal(env.storageLocal.data.autoShowCached, false);
 
+    // 凭据未变：切换备用槽立即持久化
     const fb2 = env.byId.get("fallbackModel2Select");
     fb2.value = "gpt-4o";
     await fb2.dispatch("change");
+    await sleep(20);
+    assert.deepEqual(env.storageLocal.data.fallbackModelsOpenAI, ["", "gpt-4o"]);
+
+    // 表单填写了尚未保存的新 Base URL：输入本身不落盘，切换下拉框也不得把
+    // 新端点的模型提前写入旧端点配置
+    const baseUrl = env.byId.get("baseUrlInput");
+    baseUrl.value = "https://relay.example/v1";
+    await baseUrl.dispatch("input");
+    await sleep(750);
+    assert.equal(env.storageLocal.data.baseUrl, "https://old.example/v1");
+
+    const fb1 = env.byId.get("fallbackModel1Select");
+    fb1.value = "gpt-4o-mini";
+    await fb1.dispatch("change");
+    await sleep(20);
     assert.deepEqual(env.storageLocal.data.fallbackModelsOpenAI, ["", "gpt-4o"]);
 });
 
@@ -1778,7 +2047,7 @@ await test("获取模型列表请求在途时切换 Provider：旧 Provider 的�
         apiKeyGemini: "g-key",
         apiKeyDeepSeek: "ds-key",
         modelDeepSeek: "deepseek-v4-pro",
-        fallbackModelsDeepSeek: ["deepseek-v4-flash", ""],
+        fallbackModelsDeepSeek: ["deepseek-flash", ""],
     });
 
     let releaseGeminiList;
@@ -1802,7 +2071,7 @@ await test("获取模型列表请求在途时切换 Provider：旧 Provider 的�
             return response(200, geminiModels);
         }
         return response(200, {
-            data: [{ id: "deepseek-v4-flash" }, { id: "deepseek-v4-pro" }],
+            data: [{ id: "deepseek-flash" }, { id: "deepseek-v4-pro" }],
         });
     };
 
@@ -1821,7 +2090,7 @@ await test("获取模型列表请求在途时切换 Provider：旧 Provider 的�
     assert.equal(env.storageLocal.data.apiKeyDeepSeek, "ds-key");
     assert.deepEqual(
         env.byId.get("modelSelect").children.map((o) => o.value),
-        ["deepseek-v4-pro", "deepseek-v4-flash"],
+        ["deepseek-v4-pro", "deepseek-flash"],
     );
 
     // 旧的 Gemini 列表返回后不得污染 DeepSeek 下拉框，也不得显示旧 provider 的状态
@@ -1830,7 +2099,7 @@ await test("获取模型列表请求在途时切换 Provider：旧 Provider 的�
     await sleep(20);
     assert.deepEqual(
         env.byId.get("modelSelect").children.map((o) => o.value),
-        ["deepseek-v4-pro", "deepseek-v4-flash"],
+        ["deepseek-v4-pro", "deepseek-flash"],
         "stale Gemini list must not pollute the DeepSeek dropdown",
     );
     assert.equal(env.byId.get("status").textContent, "");

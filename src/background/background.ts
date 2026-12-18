@@ -191,16 +191,12 @@ if (messenger.messageDisplay.onMessageDisplayed) {
             return;
         }
         const badge = `${await getMessage("cachedBadge")} · ${cached.model}`;
-        await sendRawBanner(
-            tab.id,
-            {
-                action: "showBanner",
-                content: cached.text,
-                status: "success",
-                meta: badge,
-            },
-            seqAtStart,
-        );
+        await sendBannerUpdate(tab.id, message.id, seqAtStart, {
+            action: "showBanner",
+            content: cached.text,
+            status: "success",
+            meta: badge,
+        });
     });
 }
 
@@ -238,36 +234,11 @@ async function isStillShowingMessage(
     messageId: number,
     seq: number,
 ): Promise<boolean> {
-    if (tabRequestSeq.get(tabID) !== seq) {
+    if ((tabRequestSeq.get(tabID) ?? 0) !== seq) {
         return false;
     }
     const current = await messenger.messageDisplay.getDisplayedMessage(tabID);
     return current !== null && current.id === messageId;
-}
-
-// Send a payload to the banner content script. If the message display script
-// has not finished injecting yet, retry once shortly after. When `seqAtStart`
-// is given, both the first attempt and the retry are skipped if a newer
-// translation request has started on the tab in the meantime.
-async function sendRawBanner(
-    tabID: number,
-    payload: Record<string, unknown>,
-    seqAtStart?: number,
-): Promise<void> {
-    const stillCurrent = (): boolean =>
-        seqAtStart === undefined || (tabRequestSeq.get(tabID) ?? 0) === seqAtStart;
-    if (!stillCurrent()) {
-        return;
-    }
-    try {
-        await messenger.tabs.sendMessage(tabID, payload);
-    } catch {
-        await new Promise((resolve) => setTimeout(resolve, 250));
-        if (!stillCurrent()) {
-            return;
-        }
-        await messenger.tabs.sendMessage(tabID, payload).catch(() => {});
-    }
 }
 
 async function sendBannerUpdate(
