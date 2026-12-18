@@ -288,13 +288,13 @@ console.log("\nbackground.ts");
 await test("Gemini 503 立即回退到备用模型 1 并展示结果与缓存", async () => {
     const env = createBackgroundEnv({
         apiKeyGemini: "k",
-        modelGemini: "gemini-3-flash",
-        fallbackModelsGemini: ["gemini-3-flash-lite", "gemini-3-pro"],
+        modelGemini: "gemini-3.8-flash",
+        fallbackModelsGemini: ["gemini-3.5-flash-lite", "gemini-3.1-pro-preview"],
     });
     env.state.displayed.set(1, makeMessage(10, "<a@x>"));
     env.state.visibleTexts.set(1, "Hello team");
     env.state.fetchHandler = async (call) => {
-        if (call.model === "gemini-3-flash") {
+        if (call.model === "gemini-3.8-flash") {
             return response(503, { error: { message: "The model is overloaded." } });
         }
         return geminiOk(`译文来自${call.model}`);
@@ -305,25 +305,25 @@ await test("Gemini 503 立即回退到备用模型 1 并展示结果与缓存", 
 
     assert.deepEqual(
         env.state.fetchCalls.map((c) => c.model),
-        ["gemini-3-flash", "gemini-3-flash-lite"],
+        ["gemini-3.8-flash", "gemini-3.5-flash-lite"],
     );
     const banner = lastBanner(env.state);
     assert.equal(banner.status, "success");
-    assert.equal(banner.content, "译文来自gemini-3-flash-lite");
-    assert.equal(banner.meta, "gemini-3-flash-lite");
+    assert.equal(banner.content, "译文来自gemini-3.5-flash-lite");
+    assert.equal(banner.meta, "gemini-3.5-flash-lite");
 
     // progress messages: translating primary, then falling back
     const loadings = env.state.sent
         .filter((m) => m.payload.action === "showLoading")
         .map((m) => m.payload.content);
-    assert.ok(loadings.some((t) => t.includes("gemini-3-flash") && t.includes("正在使用")));
-    assert.ok(loadings.some((t) => t.includes("已立即切换至 gemini-3-flash-lite")));
+    assert.ok(loadings.some((t) => t.includes("gemini-3.8-flash") && t.includes("正在使用")));
+    assert.ok(loadings.some((t) => t.includes("已立即切换至 gemini-3.5-flash-lite")));
 
     const cache = env.browser.storage.local.data.translationCache;
     const keys = Object.keys(cache);
     assert.equal(keys.length, 1);
     assert.match(keys[0], /^v2::zh_CN::<a@x>$/);
-    assert.equal(cache[keys[0]].model, "gemini-3-flash-lite");
+    assert.equal(cache[keys[0]].model, "gemini-3.5-flash-lite");
 });
 
 await test("三级回退链：主模型 503 → 备用 1 429 → 备用 2 成功", async () => {
@@ -396,7 +396,7 @@ await test("401 不触发回退，并显示本地化简短错误（不泄露原�
 await test("Gemini 请求：systemInstruction + x-goog-api-key 头 + 关闭 thinking + 边界标签", async () => {
     const env = createBackgroundEnv({
         apiKeyGemini: "secret-key",
-        modelGemini: "gemini-3-flash",
+        modelGemini: "gemini-3.8-flash",
     });
     env.state.displayed.set(1, makeMessage(14, "<e@x>"));
     env.state.visibleTexts.set(1, "Please translate me");
@@ -422,7 +422,7 @@ await test("Gemini 请求：systemInstruction + x-goog-api-key 头 + 关闭 thin
 await test("Gemini 400 提示 thinking 不被支持时去掉 thinkingConfig 重试", async () => {
     const env = createBackgroundEnv({
         apiKeyGemini: "k",
-        modelGemini: "gemini-3-flash",
+        modelGemini: "gemini-3.8-flash",
     });
     env.state.displayed.set(1, makeMessage(15, "<f@x>"));
     env.state.visibleTexts.set(1, "Hi");
@@ -447,7 +447,7 @@ await test("Gemini 400 提示 thinking 不被支持时去掉 thinkingConfig 重�
 await test("Gemini 过滤 thought 片段并剥离 Markdown 代码围栏", async () => {
     const env = createBackgroundEnv({
         apiKeyGemini: "k",
-        modelGemini: "gemini-3-flash",
+        modelGemini: "gemini-3.8-flash",
     });
     env.state.displayed.set(1, makeMessage(16, "<g@x>"));
     env.state.visibleTexts.set(1, "Hi");
@@ -518,7 +518,7 @@ await test("OpenAI 兼容模式：使用自定义 Base URL 并去掉尾部斜杠
 await test("缓存命中：第二次点击不调用 API，横幅标记已缓存", async () => {
     const env = createBackgroundEnv({
         apiKeyGemini: "k",
-        modelGemini: "gemini-3-flash",
+        modelGemini: "gemini-3.8-flash",
     });
     env.state.displayed.set(1, makeMessage(20, "<j@x>"));
     env.state.visibleTexts.set(1, "Hello");
@@ -527,21 +527,21 @@ await test("缓存命中：第二次点击不调用 API，横幅标记已缓存"
     await loadBackground();
     await clickTranslate(env.listeners, 1);
     assert.equal(env.state.fetchCalls.length, 1);
-    assert.equal(lastBanner(env.state).meta, "gemini-3-flash");
+    assert.equal(lastBanner(env.state).meta, "gemini-3.8-flash");
 
     env.state.sent.length = 0;
     await clickTranslate(env.listeners, 1);
     assert.equal(env.state.fetchCalls.length, 1, "cache hit must not call the API");
     const banner = lastBanner(env.state);
     assert.equal(banner.content, "缓存译文");
-    assert.equal(banner.meta, "已缓存 · gemini-3-flash");
+    assert.equal(banner.meta, "已缓存 · gemini-3.8-flash");
     assert.ok(!sentActions(env.state).includes("showLoading"));
 });
 
 await test("不同目标语言使用不同缓存键，互不复用", async () => {
     const env = createBackgroundEnv({
         apiKeyGemini: "k",
-        modelGemini: "gemini-3-flash",
+        modelGemini: "gemini-3.8-flash",
         targetLang: "en",
     });
     env.state.displayed.set(1, makeMessage(21, "<k@x>"));
@@ -566,7 +566,7 @@ await test("不同目标语言使用不同缓存键，互不复用", async () =>
 await test("右键「重新翻译」忽略缓存并覆盖缓存条目", async () => {
     const env = createBackgroundEnv({
         apiKeyGemini: "k",
-        modelGemini: "gemini-3-flash",
+        modelGemini: "gemini-3.8-flash",
     });
     env.state.displayed.set(1, makeMessage(22, "<l@x>"));
     env.state.visibleTexts.set(1, "Hello");
@@ -588,7 +588,7 @@ await test("右键「重新翻译」忽略缓存并覆盖缓存条目", async ()
 await test("翻译邮件 A 期间切到邮件 B：A 的译文不会贴到 B 上，但仍写入缓存", async () => {
     const env = createBackgroundEnv({
         apiKeyGemini: "k",
-        modelGemini: "gemini-3-flash",
+        modelGemini: "gemini-3.8-flash",
     });
     const msgA = makeMessage(30, "<a-race@x>");
     const msgB = makeMessage(31, "<b-race@x>");
@@ -635,7 +635,7 @@ await test("翻译邮件 A 期间切到邮件 B：A 的译文不会贴到 B 上�
 await test("内容脚本尚未注入时，横幅消息延迟重试一次", async () => {
     const env = createBackgroundEnv({
         apiKeyGemini: "k",
-        modelGemini: "gemini-3-flash",
+        modelGemini: "gemini-3.8-flash",
     });
     env.state.displayed.set(1, makeMessage(40, "<m@x>"));
     env.state.visibleTexts.set(1, "Hello");
@@ -653,7 +653,7 @@ await test("打开已缓存的邮件自动显示译文；关闭开关后不再�
     const env = createBackgroundEnv({
         apiKeyGemini: "k",
         translationCache: {
-            "v2::zh_CN::<n@x>": { text: "已缓存译文", model: "gemini-3-flash", updatedAt: 1 },
+            "v2::zh_CN::<n@x>": { text: "已缓存译文", model: "gemini-3.8-flash", updatedAt: 1 },
         },
     });
     env.state.displayed.set(1, makeMessage(50, "<n@x>"));
@@ -663,7 +663,7 @@ await test("打开已缓存的邮件自动显示译文；关闭开关后不再�
         await fn({ id: 1 }, makeMessage(50, "<n@x>"));
     }
     assert.equal(lastBanner(env.state)?.content, "已缓存译文");
-    assert.equal(lastBanner(env.state)?.meta, "已缓存 · gemini-3-flash");
+    assert.equal(lastBanner(env.state)?.meta, "已缓存 · gemini-3.8-flash");
 
     env.state.sent.length = 0;
     await env.browser.storage.local.set({ autoShowCached: false });
@@ -700,7 +700,7 @@ await test("缓存超过 200 条时淘汰最久未使用的条目", async () => 
     }
     const env = createBackgroundEnv({
         apiKeyGemini: "k",
-        modelGemini: "gemini-3-flash",
+        modelGemini: "gemini-3.8-flash",
         translationCache: cache,
     });
     env.state.displayed.set(1, makeMessage(70, "<fresh@x>"));
@@ -742,7 +742,7 @@ await test("设置页消息：getCacheStats / clearCache / openOptionsPage", asy
 await test("主工具栏按钮与右键菜单：直达设置页 / 触发重新翻译", async () => {
     const env = createBackgroundEnv({
         apiKeyGemini: "k",
-        modelGemini: "gemini-3-flash",
+        modelGemini: "gemini-3.8-flash",
     });
     env.state.displayed.set(1, makeMessage(80, "<p@x>"));
     env.state.visibleTexts.set(1, "Hello");
@@ -793,7 +793,7 @@ await test("未设置 API 密钥时给出本地化提示，不发起网络请求
 await test("内容脚本不可用时回退到 MIME 纯文本，并做段落去重", async () => {
     const env = createBackgroundEnv({
         apiKeyGemini: "k",
-        modelGemini: "gemini-3-flash",
+        modelGemini: "gemini-3.8-flash",
     });
     env.state.displayed.set(1, makeMessage(100, "<r@x>"));
     // no visibleTexts entry -> extractVisibleText throws -> fallback path
@@ -826,7 +826,7 @@ await test("内容脚本不可用时回退到 MIME 纯文本，并做段落去�
 await test("段落去重：合法短行（Yes / $0.00 / Thanks,）保留，仅长行（≥25 字）全局去重", async () => {
     const env = createBackgroundEnv({
         apiKeyGemini: "k",
-        modelGemini: "gemini-3-flash",
+        modelGemini: "gemini-3.8-flash",
     });
     const longLine = "This is a long repeated marketing paragraph line that appears twice.";
     env.state.displayed.set(1, makeMessage(101, "<s@x>"));
@@ -883,7 +883,7 @@ await test("Gemini 3.x / 4.x 使用 thinkingLevel: minimal（不传已弃用的 
     }
 });
 
-await test("Gemini 未保存模型时使用默认模型 gemini-3-flash", async () => {
+await test("Gemini 未保存模型时使用默认模型 gemini-3.8-flash", async () => {
     const env = createBackgroundEnv({
         apiKeyGemini: "k",
     });
@@ -893,13 +893,13 @@ await test("Gemini 未保存模型时使用默认模型 gemini-3-flash", async (
     await loadBackground();
     await clickTranslate(env.listeners, 1);
 
-    assert.equal(env.state.fetchCalls[0].model, "gemini-3-flash");
+    assert.equal(env.state.fetchCalls[0].model, "gemini-3.8-flash");
     assert.deepEqual(env.state.fetchCalls[0].body.generationConfig.thinkingConfig, {
         thinkingLevel: "minimal",
     });
 });
 
-await test("已保存的 Gemini 2.x 模型被忽略，自动回退到默认 gemini-3-flash", async () => {
+await test("已保存的 Gemini 2.x 模型被忽略，自动回退到默认 gemini-3.8-flash", async () => {
     const env = createBackgroundEnv({
         apiKeyGemini: "k",
         modelGemini: "gemini-2.5-flash",
@@ -912,7 +912,7 @@ await test("已保存的 Gemini 2.x 模型被忽略，自动回退到默认 gemi
     await clickTranslate(env.listeners, 1);
 
     assert.equal(env.state.fetchCalls.length, 1);
-    assert.equal(env.state.fetchCalls[0].model, "gemini-3-flash");
+    assert.equal(env.state.fetchCalls[0].model, "gemini-3.8-flash");
     assert.deepEqual(env.state.fetchCalls[0].body.generationConfig.thinkingConfig, {
         thinkingLevel: "minimal",
     });
@@ -923,7 +923,7 @@ await test("Gemini 2.x 与 3.x 混合链：跳过 2.x，保留 3.x 备用模型"
     const env = createBackgroundEnv({
         apiKeyGemini: "k",
         modelGemini: "gemini-2.5-flash",
-        fallbackModelsGemini: ["gemini-3-pro", "gemini-2.5-pro"],
+        fallbackModelsGemini: ["gemini-3.1-pro-preview", "gemini-2.5-pro"],
     });
     env.state.displayed.set(1, makeMessage(212, "<g3@x>"));
     env.state.visibleTexts.set(1, "Hi");
@@ -933,7 +933,7 @@ await test("Gemini 2.x 与 3.x 混合链：跳过 2.x，保留 3.x 备用模型"
 
     assert.deepEqual(
         env.state.fetchCalls.map((c) => c.model),
-        ["gemini-3-pro"],
+        ["gemini-3.1-pro-preview"],
     );
 });
 
@@ -997,7 +997,7 @@ await test("DeepSeek 未保存模型时使用默认模型 deepseek-flash", async
 await test("两封邮件并发翻译完成：缓存写入串行化，不丢失任何条目", async () => {
     const env = createBackgroundEnv({
         apiKeyGemini: "k",
-        modelGemini: "gemini-3-flash",
+        modelGemini: "gemini-3.8-flash",
     });
     const msgA = makeMessage(120, "<conc-a@x>");
     const msgB = makeMessage(121, "<conc-b@x>");
@@ -1044,7 +1044,7 @@ await test("两封邮件并发翻译完成：缓存写入串行化，不丢失�
 await test("自动展示缓存的 250ms 重试期间触发手动重译：旧缓存横幅不会覆盖新请求", async () => {
     const env = createBackgroundEnv({
         apiKeyGemini: "k",
-        modelGemini: "gemini-3-flash",
+        modelGemini: "gemini-3.8-flash",
         translationCache: {
             "v2::zh_CN::<n2@x>": { text: "旧缓存译文", model: "m", updatedAt: 1 },
         },
@@ -1232,8 +1232,8 @@ function createOptionsEnv(storageInit = {}) {
                 models: [
                     { name: "models/gemini-2.5-flash", supportedGenerationMethods: ["generateContent"] },
                     { name: "models/gemini-2.5-pro", supportedGenerationMethods: ["generateContent"] },
-                    { name: "models/gemini-3-flash", supportedGenerationMethods: ["generateContent"] },
-                    { name: "models/gemini-3-pro", supportedGenerationMethods: ["generateContent"] },
+                    { name: "models/gemini-3.8-flash", supportedGenerationMethods: ["generateContent"] },
+                    { name: "models/gemini-3.1-pro-preview", supportedGenerationMethods: ["generateContent"] },
                     { name: "models/text-embedding-004", supportedGenerationMethods: ["embedContent"] },
                     { name: "models/imagen-3.0", supportedGenerationMethods: ["predict"] },
                 ],
@@ -1260,23 +1260,23 @@ await test("设置页初始化：回填语言/目标语言/密钥/模型，并�
         targetLang: "fr",
         apiMode: "gemini",
         apiKeyGemini: "g-key",
-        modelGemini: "gemini-3-pro",
-        fallbackModelsGemini: ["gemini-3-flash", ""],
+        modelGemini: "gemini-3.1-pro-preview",
+        fallbackModelsGemini: ["gemini-3.8-flash", ""],
     });
     await loadOptions();
 
     assert.equal(env.byId.get("langSelect").value, "en");
     assert.equal(env.byId.get("targetSelect").value, "fr");
     assert.equal(env.byId.get("apiKeyInput").value, "g-key");
-    assert.equal(env.byId.get("modelSelect").value, "gemini-3-pro");
-    assert.equal(env.byId.get("fallbackModel1Select").value, "gemini-3-flash");
+    assert.equal(env.byId.get("modelSelect").value, "gemini-3.1-pro-preview");
+    assert.equal(env.byId.get("fallbackModel1Select").value, "gemini-3.8-flash");
     assert.equal(env.byId.get("fallbackModel2Select").value, "");
     assert.equal(env.i18nEls[0].textContent, "Thunderbird Translate Fork Settings");
     assert.equal(env.placeholderEls[0].placeholder, "Enter your API key");
 
     // probe filtered out non-generative models (embedding / imagen)
     const modelOptions = env.byId.get("modelSelect").children.map((o) => o.value);
-    assert.deepEqual(modelOptions, ["gemini-3-flash", "gemini-3-pro"]);
+    assert.deepEqual(modelOptions, ["gemini-3.8-flash", "gemini-3.1-pro-preview"]);
     // probe uses the header, not ?key=
     const probe = env.state.fetchCalls[0];
     assert.ok(!probe.url.includes("key="));
@@ -1288,13 +1288,13 @@ await test("设置页忽略已保存的 Gemini 2.x 模型，并从探测列表�
         apiMode: "gemini",
         apiKeyGemini: "g-key",
         modelGemini: "gemini-2.5-pro",
-        fallbackModelsGemini: ["gemini-2.5-flash", "gemini-3-pro"],
+        fallbackModelsGemini: ["gemini-2.5-flash", "gemini-3.1-pro-preview"],
     });
     await loadOptions();
 
     const modelOptions = env.byId.get("modelSelect").children.map((o) => o.value);
-    assert.deepEqual(modelOptions, ["gemini-3-flash", "gemini-3-pro"]);
-    assert.equal(env.byId.get("modelSelect").value, "gemini-3-pro");
+    assert.deepEqual(modelOptions, ["gemini-3.8-flash", "gemini-3.1-pro-preview"]);
+    assert.equal(env.byId.get("modelSelect").value, "gemini-3.1-pro-preview");
     for (const id of ["fallbackModel1Select", "fallbackModel2Select"]) {
         const values = env.byId.get(id).children.map((o) => o.value);
         assert.ok(!values.some((m) => /^gemini-2/.test(m)), `${id} still offers 2.x: ${values}`);
@@ -1344,7 +1344,7 @@ await test("输入密钥后自动探测模型但不落盘（分层持久化：�
     assert.ok(probe, "model list should be probed");
     assert.equal(probe.init.headers["x-goog-api-key"], "typed-key");
     const modelOptions = env.byId.get("modelSelect").children.map((o) => o.value);
-    assert.deepEqual(modelOptions, ["gemini-3-flash", "gemini-3-pro"]);
+    assert.deepEqual(modelOptions, ["gemini-3.8-flash", "gemini-3.1-pro-preview"]);
     // ...but the unverified key must not be persisted
     assert.ok(!env.storageLocal.data.apiKeyGemini, "unverified key must not be persisted");
 });
@@ -1424,7 +1424,7 @@ await test("输入错误密钥并触发 input/change 后点「保存并测试」
     const env = createOptionsEnv({
         apiMode: "gemini",
         apiKeyGemini: "good-key",
-        modelGemini: "gemini-3-flash",
+        modelGemini: "gemini-3.8-flash",
     });
     await loadOptions();
 
@@ -1466,8 +1466,8 @@ await test("探活挂起 / 去抖未触发时切换 Provider：旧 Provider 的�
     const geminiModels = {
         models: [
             { name: "models/gemini-2.5-flash", supportedGenerationMethods: ["generateContent"] },
-            { name: "models/gemini-3-flash", supportedGenerationMethods: ["generateContent"] },
-            { name: "models/gemini-3-pro", supportedGenerationMethods: ["generateContent"] },
+            { name: "models/gemini-3.8-flash", supportedGenerationMethods: ["generateContent"] },
+            { name: "models/gemini-3.1-pro-preview", supportedGenerationMethods: ["generateContent"] },
         ],
     };
     const deepseekModels = {
