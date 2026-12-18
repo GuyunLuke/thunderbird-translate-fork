@@ -1603,6 +1603,188 @@ await test("探活挂起 / 去抖未触发时切换 Provider：旧 Provider 的�
 });
 
 // ---------------------------------------------------------------------------
+// banner.ts: concurrency and re-injection safety
+// ---------------------------------------------------------------------------
+console.log("\nbanner.ts");
+
+function makeFakeElement(tagName) {
+    const el = {
+        nodeType: 1,
+        tagName: tagName.toUpperCase(),
+        childNodes: [],
+        parentNode: null,
+        className: "",
+        id: "",
+        textContent: "",
+        onclick: null,
+        attributes: {},
+        get firstChild() {
+            return this.childNodes[0] || null;
+        },
+        setAttribute(name, value) {
+            this.attributes[name] = String(value);
+        },
+        appendChild(child) {
+            child.parentNode = this;
+            this.childNodes.push(child);
+            return child;
+        },
+        insertBefore(child, ref) {
+            child.parentNode = this;
+            const idx = ref ? this.childNodes.indexOf(ref) : -1;
+            if (idx === -1) this.childNodes.push(child);
+            else this.childNodes.splice(idx, 0, child);
+            return child;
+        },
+        remove() {
+            if (this.parentNode) {
+                const idx = this.parentNode.childNodes.indexOf(this);
+                if (idx !== -1) this.parentNode.childNodes.splice(idx, 1);
+            }
+            this.parentNode = null;
+        },
+    };
+    el.classList = {
+        contains: (cls) => el.className.split(/\s+/).includes(cls),
+    };
+    return el;
+}
+
+function createFakeDocument() {
+    const doc = {
+        body: makeFakeElement("body"),
+        createElement(tag) {
+            return makeFakeElement(tag);
+        },
+        _allElements() {
+            const out = [];
+            const walk = (node) => {
+                for (const child of node.childNodes || []) {
+                    out.push(child);
+                    walk(child);
+                }
+            };
+            walk(this.body);
+            return out;
+        },
+        querySelectorAll(selector) {
+            if (selector.startsWith(".")) {
+                const cls = selector.slice(1);
+                return this._allElements().filter((el) => el.classList.contains(cls));
+            }
+            return [];
+        },
+        querySelector(selector) {
+            return this.querySelectorAll(selector)[0] || null;
+        },
+    };
+    return doc;
+}
+
+function createBannerEnv() {
+    const document = createFakeDocument();
+    const listeners = [];
+    const { api: storageLocal } = makeStorage({});
+    globalThis.window = {};
+    globalThis.document = document;
+    globalThis.browser = {
+        runtime: {
+            getURL: (p) => p.replace(/^\//, ""),
+            onMessage: { addListener: (fn) => listeners.push(fn) },
+            sendMessage: async () => {},
+        },
+        storage: { local: storageLocal },
+    };
+    globalThis.fetch = async (url) => {
+        const urlStr = String(url);
+        if (urlStr.startsWith("_locales/")) {
+            return response(200, localeData[urlStr.split("/")[1]]);
+        }
+        throw new Error(`unexpected fetch: ${urlStr}`);
+    };
+    return { document, listeners, storageLocal };
+}
+
+async function loadBanner() {
+    const outfile = await bundle("src/banner/banner.ts", "banner.cjs");
+    delete require.cache[require.resolve(outfile)];
+    require(outfile);
+}
+
+function bannersOf(document) {
+    return document.querySelectorAll(".translation-banner");
+}
+
+function bannerText(banner) {
+    // children: [header, bannerText]
+    return banner.childNodes[1]?.textContent;
+}
+
+await test("banner：连续两次 showBanner 只保留一个横幅且后到者生效", async () => {
+    const env = createBannerEnv();
+    await loadBanner();
+    assert.equal(env.listeners.length, 1);
+
+    const listener = env.listeners[0];
+    // two messages delivered back to back, as with a double click
+    listener({ action: "showBanner", content: "第一版", status: "success", meta: "m" });
+    listener({ action: "showBanner", content: "第二版", status: "success", meta: "m2" });
+    await sleep(40);
+
+    const banners = bannersOf(env.document);
+    assert.equal(banners.length, 1, "exactly one banner must be rendered");
+    assert.equal(bannerText(banners[0]), "第二版");
+});
+
+await test("banner：showLoading 与 showBanner 乱序到达时 loading 不会覆盖最终结果", async () => {
+    const env = createBannerEnv();
+    await loadBanner();
+    const listener = env.listeners[0];
+
+    listener({ action: "showLoading" });
+    listener({ action: "showBanner", content: "最终译文", status: "success" });
+    await sleep(40);
+
+    const banners = bannersOf(env.document);
+    assert.equal(banners.length, 1);
+    assert.equal(bannerText(banners[0]), "最终译文");
+});
+
+await test("banner：重复注入脚本不会注册第二个监听器", async () => {
+    const env = createBannerEnv();
+    await loadBanner();
+    await loadBanner(); // simulate executeScript() injecting the script again
+    assert.equal(env.listeners.length, 1);
+
+    env.listeners[0]({ action: "showBanner", content: "唯一", status: "success" });
+    await sleep(40);
+    assert.equal(bannersOf(env.document).length, 1);
+});
+
+await test("banner：ping 返回 ok，showBanner/hideBanner 清除全部横幅含历史残留", async () => {
+    const env = createBannerEnv();
+    await loadBanner();
+    const listener = env.listeners[0];
+
+    const pong = await listener({ action: "ping" });
+    assert.deepEqual(pong, { ok: true });
+
+    // pre-existing duplicate banners (e.g. left over from an older version)
+    for (let i = 0; i < 2; i++) {
+        const stale = env.document.createElement("div");
+        stale.className = "translation-banner success";
+        env.document.body.appendChild(stale);
+    }
+    listener({ action: "showBanner", content: "新横幅", status: "success" });
+    await sleep(40);
+    assert.equal(bannersOf(env.document).length, 1);
+
+    listener({ action: "hideBanner" });
+    await sleep(40);
+    assert.equal(bannersOf(env.document).length, 0);
+});
+
+// ---------------------------------------------------------------------------
 // Static checks: manifest, locales, security invariants
 // ---------------------------------------------------------------------------
 console.log("\nstatic checks");

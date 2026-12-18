@@ -11,7 +11,7 @@
     (tab) => tab.type && ["mail", "messageDisplay"].includes(tab.type),
   );
   for (const messageTab of messageTabs) {
-    if (!messageTab.id) {
+    if (messageTab.id === undefined) {
       continue;
     }
     // Make sure the tab is displaying a single message. The mail tab could also
@@ -23,6 +23,17 @@
       if (messages.length != 1) {
         continue;
       }
+    }
+    // executeScript() does not deduplicate: if the banner script from a
+    // registered message display script is already active in this tab,
+    // injecting it again would register a second onMessage listener and every
+    // banner would be rendered twice. Ping the content script first.
+    const alreadyInjected = await messenger.tabs
+      .sendMessage(messageTab.id, { action: "ping" })
+      .then((reply: any) => Boolean(reply?.ok))
+      .catch(() => false);
+    if (alreadyInjected) {
+      continue;
     }
     await browser.tabs.executeScript(messageTab.id, {
       file: "/src/banner/banner.js",

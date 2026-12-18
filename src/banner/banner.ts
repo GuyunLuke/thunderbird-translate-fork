@@ -6,34 +6,73 @@ interface ShowBannerOptions {
     meta?: string;
 }
 
-browser.runtime.onMessage.addListener((message: any) => {
-    if (message?.action === "extractVisibleText") {
-        return Promise.resolve({ text: extractVisibleTextFromBody() });
-    }
-    if (message?.action === "showLoading") {
-        void (async () => {
-            const content =
-                typeof message.content === "string" && message.content
-                    ? message.content
-                    : await getMessage("loadingMessage");
-            await showBanner({ content, status: "loading", meta: message.meta });
-        })();
+const BANNER_SELECTOR = ".translation-banner";
+const INSTALL_FLAG = "__thunderbirdTranslateBannerInstalled";
+
+// Banner DOM updates are serialized. showBanner() yields while awaiting
+// getMessage() (locale lookup), so two updates arriving back to back could
+// both pass the "remove existing banner" step and each insert a banner.
+// Every update goes through one queue so the last message wins and only one
+// banner can ever be present.
+let bannerQueue: Promise<void> = Promise.resolve();
+function enqueueBannerUpdate(task: () => Promise<void>): Promise<void> {
+    const next = bannerQueue.then(task, task);
+    bannerQueue = next.catch(() => {});
+    return next;
+}
+
+function removeAllBanners(): void {
+    document.querySelectorAll(BANNER_SELECTOR).forEach((el) => el.remove());
+}
+
+function registerBannerListener(): void {
+    browser.runtime.onMessage.addListener((message: any) => {
+        if (message?.action === "ping") {
+            return Promise.resolve({ ok: true });
+        }
+        if (message?.action === "extractVisibleText") {
+            return Promise.resolve({ text: extractVisibleTextFromBody() });
+        }
+        if (message?.action === "showLoading") {
+            void enqueueBannerUpdate(async () => {
+                const content =
+                    typeof message.content === "string" && message.content
+                        ? message.content
+                        : await getMessage("loadingMessage");
+                await showBanner({ content, status: "loading", meta: message.meta });
+            });
+            return;
+        }
+        if (message?.action === "showBanner") {
+            void enqueueBannerUpdate(() =>
+                showBanner({
+                    content: message.content,
+                    status: message.status === "error" ? "error" : "success",
+                    meta: message.meta,
+                }),
+            );
+            return;
+        }
+        if (message?.action === "hideBanner") {
+            void enqueueBannerUpdate(async () => {
+                removeAllBanners();
+            });
+            return;
+        }
         return;
-    }
-    if (message?.action === "showBanner") {
-        void showBanner({
-            content: message.content,
-            status: message.status === "error" ? "error" : "success",
-            meta: message.meta,
-        });
-        return;
-    }
-    if (message?.action === "hideBanner") {
-        document.querySelector(".translation-banner")?.remove();
-        return;
-    }
-    return;
-});
+    });
+}
+
+// Thunderbird's messageDisplayScripts injection and the manual executeScript()
+// for already open tabs can both land in the same page (for example after the
+// add-on is reloaded or the same message is displayed again). Running this
+// script a second time must not register a second onMessage listener, which
+// would render every banner twice.
+const bannerWindow = window as unknown as Record<string, unknown>;
+if (!bannerWindow[INSTALL_FLAG]) {
+    bannerWindow[INSTALL_FLAG] = true;
+    registerBannerListener();
+}
 
 function extractVisibleTextFromBody(): string {
     if (!document.body) {
@@ -118,10 +157,7 @@ function extractVisibleTextFromBody(): string {
 }
 
 async function showBanner(opts: ShowBannerOptions): Promise<void> {
-    const existingBanner = document.querySelector(".translation-banner");
-    if (existingBanner) {
-        existingBanner.remove();
-    }
+    removeAllBanners();
 
     const banner = document.createElement("div");
     banner.className = `translation-banner ${opts.status}`;
