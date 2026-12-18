@@ -6,8 +6,7 @@
         "clean": "rimraf dist web-ext-artifacts",
         "build:dev": "cross-env NODE_ENV=dev ts-node scripts/build.ts",
         "build:prod": "cross-env NODE_ENV=prod ts-node scripts/build.ts",
-        "build:web-ext": "npm run build:prod && web-ext build --source-dir=dist --overwrite-dest -n thunderbird-translate-fork.xpi",
-        "build:xpi": "npm run build:prod && cd dist && zip -oX -r ../thunderbird-translate-fork.xpi * && cd ..",
+        "build:xpi": "npm run build:prod && web-ext build --source-dir=dist --overwrite-dest --filename \"thunderbird-translate-fork-{version}.xpi\"",
         "test": "node test/run-tests.mjs",
         "dev": "tsc -w"
     },
@@ -19,6 +18,7 @@
         "esbuild": "^0.25.11",
         "rimraf": "^6.1.2",
         "ts-node": "^10.9.2",
-        "typescript": "^5.9.3"
+        "typescript": "^5.9.3",
+        "web-ext": "^10.10.0"
     }
 }
