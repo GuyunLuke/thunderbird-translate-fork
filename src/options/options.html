@@ -47,6 +47,11 @@
 	<label for="apiKeyInput" id="apiKeyLabel" data-i18n="apiKey">API Key</label>
 	<input type="password" id="apiKeyInput" data-i18n-placeholder="apiKeyPlaceholder" placeholder="Enter your API key" required autocomplete="off">
 
+	<div class="fetch-models-row">
+		<button id="fetchModelsButton" type="button" class="secondary-btn" data-i18n="fetchModels">Fetch model list</button>
+	</div>
+	<p class="hint" data-i18n="fetchModelsHint">Requests the model list with the API key (and Base URL) entered above. No settings are saved.</p>
+
 	<label for="modelSelect" data-i18n="model">Model</label>
 	<select id="modelSelect"></select>
 
@@ -58,6 +63,7 @@
 	<p class="hint" data-i18n="fallbackHint">When the primary model returns 503 / 429 / timeout, it immediately falls back in order.</p>
 
 	<button id="testButton" data-i18n="saveTest">Save &amp; Test</button>
+	<p class="hint" data-i18n="saveTestHint">Sends one tiny translation request to the primary model and each configured fallback model; the key and settings are saved only if all of them pass.</p>
 	<p id="status" style="color: green;"></p>
 
 	<hr class="divider">

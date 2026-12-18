@@ -69,6 +69,9 @@ const baseUrlRow = document.getElementById("baseUrlRow") as HTMLDivElement;
 const baseUrlInput = document.getElementById("baseUrlInput") as HTMLInputElement;
 const statusPar = document.getElementById("status") as HTMLParagraphElement;
 const testButton = document.getElementById("testButton") as HTMLButtonElement;
+const fetchModelsButton = document.getElementById(
+    "fetchModelsButton",
+) as HTMLButtonElement;
 const autoShowCachedCheckbox = document.getElementById(
     "autoShowCachedCheckbox",
 ) as HTMLInputElement;
@@ -80,7 +83,6 @@ const clearCacheButton = document.getElementById(
 ) as HTMLButtonElement;
 
 let statusTimer: number | undefined;
-let modelProbeTimer: number | undefined;
 
 function currentMode(): string {
     return apiModeSelect.value;
@@ -96,8 +98,12 @@ function isNonTranslationGeminiModel(model: string): boolean {
     return /(?:-image|-tts|-live\b|robotics|nano-banana)/i.test(model || "");
 }
 
-async function showStatus(key: string, color: string): Promise<void> {
-    statusPar.textContent = await getMessage(key);
+async function showStatus(
+    key: string,
+    color: string,
+    vars?: Record<string, string | number>,
+): Promise<void> {
+    statusPar.textContent = await getMessage(key, vars);
     statusPar.style.color = color;
     if (statusTimer !== undefined) {
         clearTimeout(statusTimer);
@@ -248,18 +254,13 @@ async function updateModeUI(): Promise<void> {
 }
 
 apiModeSelect.addEventListener("change", async () => {
-    // Cancel any pending model probe from the previous provider, then persist
-    // only the provider selection. Credentials (apiKey / baseUrl) are saved
-    // exclusively by a successful "Save & Test", so an unsaved or wrong key
-    // can never overwrite the working one, and the key/base URL inputs still
-    // hold the previous provider's values at this point.
-    if (modelProbeTimer !== undefined) {
-        clearTimeout(modelProbeTimer);
-        modelProbeTimer = undefined;
-    }
+    // Persist only the provider selection. Credentials (apiKey / baseUrl) are
+    // saved exclusively by a successful "Save & Test", so an unsaved or wrong
+    // key can never overwrite the working one, and the key/base URL inputs still
+    // hold the previous provider's values at this point. The model list is only
+    // fetched on demand via the "Fetch model list" button.
     await messenger.storage.local.set({ apiMode: currentMode() });
     await updateModeUI();
-    await probeModelsForCurrentMode();
 });
 
 modelSelect.addEventListener("change", () => {
@@ -280,33 +281,34 @@ autoShowCachedCheckbox.addEventListener("change", () => {
     });
 });
 
-function scheduleModelProbe(): void {
+// Fetching the model list is an explicit action: it probes the provider's
+// /models endpoint with the key currently typed in the form, fills the
+// dropdowns and does NOT persist any setting.
+fetchModelsButton.onclick = async () => {
     const mode = currentMode();
     const key = apiKeyInput.value.trim();
-    if (modelProbeTimer !== undefined) {
-        clearTimeout(modelProbeTimer);
+    if (!key) {
+        await showStatus("enterApiKey", "red");
+        return;
     }
-    modelProbeTimer = window.setTimeout(async () => {
-        if (currentMode() !== mode || apiKeyInput.value.trim() !== key) {
-            return;
-        }
-        if (!key) {
-            return;
-        }
+    fetchModelsButton.disabled = true;
+    try {
         const models = await fetchModelList(mode, key);
-        // The user may have switched provider or edited the key while the
-        // request was in flight: never pour one provider's models into another.
+        // Provider or key may have changed while the request was in flight:
+        // never pour one provider's models into another.
         if (currentMode() !== mode || apiKeyInput.value.trim() !== key) {
             return;
         }
-        if (models.length) {
-            await fillAllModelDropdowns(models);
+        if (!models.length) {
+            await showStatus("modelsFetchFailed", "red");
+            return;
         }
-    }, 600);
-}
-
-apiKeyInput.addEventListener("input", scheduleModelProbe);
-baseUrlInput.addEventListener("input", scheduleModelProbe);
+        await fillAllModelDropdowns(models);
+        await showStatus("modelsFetched", "green", { count: models.length });
+    } finally {
+        fetchModelsButton.disabled = false;
+    }
+};
 
 langSelect.addEventListener("change", async () => {
     await setLanguage(langSelect.value as Lang);
@@ -314,21 +316,6 @@ langSelect.addEventListener("change", async () => {
     await updateModeUI();
     await refreshCacheStats();
 });
-
-async function probeModelsForCurrentMode(): Promise<void> {
-    const mode = currentMode();
-    const key = apiKeyInput.value.trim();
-    if (!key) {
-        return;
-    }
-    const models = await fetchModelList(mode, key);
-    if (currentMode() !== mode || apiKeyInput.value.trim() !== key) {
-        return;
-    }
-    if (models.length) {
-        await fillAllModelDropdowns(models);
-    }
-}
 
 async function fetchModelList(mode: string, apiKey: string): Promise<string[]> {
     try {
@@ -399,6 +386,12 @@ clearCacheButton.onclick = async () => {
     await showStatus("cacheCleared", "green");
 };
 
+function hasOption(select: HTMLSelectElement, value: string): boolean {
+    return Array.from(select.children).some(
+        (child) => (child as HTMLOptionElement).value === value,
+    );
+}
+
 testButton.onclick = async () => {
     const mode = currentMode();
     const apiKey = apiKeyInput.value.trim();
@@ -408,72 +401,79 @@ testButton.onclick = async () => {
         return;
     }
 
-    const isGemini = mode === "gemini";
-    const isDeepSeek = mode === "deepseek";
+    const fallbacks = [
+        fallbackModel1Select.value,
+        fallbackModel2Select.value,
+    ].filter(Boolean);
+    const targetLang = targetSelect.value === "auto" ? undefined : targetSelect.value;
+    const baseUrl = mode === "openai" ? baseUrlInput.value.trim() : "";
 
-    let urls: string[];
-    let headers: Record<string, string>;
-
-    if (isGemini) {
-        urls = ["https://generativelanguage.googleapis.com/v1beta/models?pageSize=1"];
-        headers = {
-            "Content-Type": "application/json",
-            "x-goog-api-key": apiKey,
-        };
-    } else {
-        const baseUrl = isDeepSeek
-            ? DEFAULT_DEEPSEEK_BASE_URL
-            : (baseUrlInput.value.trim() || DEFAULT_OPENAI_BASE_URL).replace(
-                /\/+$/,
-                "",
-            );
-        headers = {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${apiKey}`,
-        };
-        urls = [`${baseUrl}/models`];
-        if (isDeepSeek) {
-            urls.push(`${baseUrl}/user/balance`);
-        }
-    }
-
+    testButton.disabled = true;
+    await showStatus("testingModels", "#555");
+    let testResult: { results?: Array<{ model: string; ok: boolean; reason?: string }> } | undefined;
     try {
-        let response: Response | undefined;
-        for (const url of urls) {
-            response = await fetch(url, { method: "GET", headers });
-            if (response.ok) {
-                break;
-            }
-        }
-
-        if (response?.ok) {
-            const models = await fetchModelList(mode, apiKey);
-            if (models.length) {
-                await fillAllModelDropdowns(models);
-            }
-
-            await messenger.storage.local.set({
-                [API_KEY_STORAGE_KEY[mode]]: apiKey,
-                ...(modelSelect.value
-                    ? { [MODEL_STORAGE_KEY[mode]]: modelSelect.value }
-                    : {}),
-                [FALLBACK_MODELS_STORAGE_KEY[mode]]: [
-                    fallbackModel1Select.value,
-                    fallbackModel2Select.value,
-                ],
+        testResult = (await browser.runtime.sendMessage({
+            action: "testModels",
+            config: {
                 apiMode: mode,
-                targetLang: targetSelect.value,
-                autoShowCached: autoShowCachedCheckbox.checked,
-                baseUrl: mode === "openai" ? baseUrlInput.value.trim() : "",
-            });
-            await showStatus("settingsSaved", "green");
-        } else {
-            await showStatus("invalidKeyOrEndpoint", "red");
-        }
+                apiKey,
+                model: modelSelect.value,
+                fallbackModels: fallbacks,
+                baseUrl,
+            },
+            targetLang,
+        })) as typeof testResult;
     } catch (error) {
-        console.warn("Error testing API key:", error);
+        console.warn("Error testing models:", error);
         await showStatus("testError", "red");
+        return;
+    } finally {
+        testButton.disabled = false;
     }
+
+    const results = testResult?.results;
+    if (!Array.isArray(results) || results.length === 0) {
+        await showStatus("testError", "red");
+        return;
+    }
+
+    const failed = results.find((r) => !r.ok);
+    if (failed) {
+        await showStatus("testFailed", "red", {
+            model: failed.model,
+            reason: failed.reason || "error",
+        });
+        return;
+    }
+
+    // All configured models answered a real (tiny) translation request:
+    // only now persist the verified credentials and settings.
+    const primaryModel = results[0]?.model || modelSelect.value;
+    if (primaryModel && !hasOption(modelSelect, primaryModel)) {
+        const option = document.createElement("option");
+        option.value = primaryModel;
+        option.textContent = primaryModel;
+        modelSelect.appendChild(option);
+    }
+    if (primaryModel) {
+        modelSelect.value = primaryModel;
+    }
+
+    await messenger.storage.local.set({
+        [API_KEY_STORAGE_KEY[mode]]: apiKey,
+        ...(primaryModel ? { [MODEL_STORAGE_KEY[mode]]: primaryModel } : {}),
+        [FALLBACK_MODELS_STORAGE_KEY[mode]]: [
+            fallbackModel1Select.value,
+            fallbackModel2Select.value,
+        ],
+        apiMode: mode,
+        targetLang: targetSelect.value,
+        autoShowCached: autoShowCachedCheckbox.checked,
+        baseUrl,
+    });
+    await showStatus("testPassed", "green", {
+        models: results.map((r) => r.model).join(", "),
+    });
 };
 
 (async () => {
@@ -499,6 +499,5 @@ testButton.onclick = async () => {
     }
 
     await updateModeUI();
-    await probeModelsForCurrentMode();
     await refreshCacheStats();
 })();

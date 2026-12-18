@@ -80,6 +80,10 @@ button:hover {
     background-color: #005a9e;
 }
 
+.fetch-models-row {
+    margin: 8px 0 6px;
+}
+
 .secondary-btn {
     background-color: #e5e7eb;
     color: #1f2937;

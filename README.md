@@ -7,7 +7,7 @@
 ## 功能特性（相对原版）
 
 - **多种 API 提供商**：Google Gemini / DeepSeek / 任意 OpenAI 兼容端点（OpenAI、Ollama、LM Studio、中转站等）
-- **模型自动探测**：填写 API 密钥后自动拉取 provider 的模型列表（`GET /models`）填充下拉菜单，无需手动输入
+- **按需获取模型列表**：点击「获取模型列表」按钮才用当前填写的密钥（和 Base URL）请求 provider 的 `/models` 并填充下拉菜单，输入或切换 provider 都不会自动发请求，也不会保存任何设置
 - **密钥与模型按 provider 隔离**：每个 provider 独立保存自己的 API 密钥与所选模型，切换 provider 不会串用
 - **三级模型自动回退**：主模型遇到 503 / 429 / 404 / 500 / 超时 / 网络错误时，立刻按顺序切换到备用模型 1、备用模型 2，并在横幅中播报切换进度（401 / 403 等密钥错误不会触发回退）
 - **本地翻译缓存（LRU，上限 200 条）**：同一封邮件（按 `Message-ID` + 目标语言区分）再次翻译直接秒出，不重复调用 API；打开已翻译过的邮件可自动显示缓存译文（可关闭）；横幅提供「↻ 重新翻译」强制忽略缓存并覆盖缓存
@@ -17,7 +17,7 @@
 - **Gemini 适配**：仅支持 Gemini 3 / 4 系列（默认 `gemini-3.5-flash-lite`，1.x / 2.x 已移除：模型列表与回退链会自动过滤 `gemini-1.*` / `gemini-2.*`，旧设置自动回退到默认模型）。使用原生 `systemInstruction`，API 密钥通过 `x-goog-api-key` 请求头发送而非拼在 URL 中，模型列表过滤掉 embedding / imagen 等非生成模型及 `-image` / `-tts` / `-live` 等非文本变体；按模型能力设置 `thinkingLevel`——`flash-lite` 与 3.x 早期 flash（3 / 3.5 / 3.6）用 `"minimal"`，3.7 / 3.8、3.x Pro 与 Gemini 4 系列直接用 `"low"`（这些模型不支持 `minimal`），遇 400（含 thinking）按 `minimal → low → 省略 thinkingConfig` 两级降级重试
 - **优化后的系统提示词**：自然语言目标语言名 + `<email_content>` 边界标签 + 6 条翻译规则（禁止总结/回复/加 Markdown 外壳、保留段落与 `>` 引用、保护 URL/代码/单号/专有名词、防提示词注入）
 - **便捷的设置入口**：主工具栏按钮、邮件工具栏翻译按钮的下拉菜单（「重新翻译（忽略缓存）」「打开设置」）、首次安装自动打开设置页
-- **分层持久化**：Provider、主模型 / 备用模型、目标语言、自动显示缓存开关修改即生效；API 密钥与 Base URL 仅在「保存并测试」验证成功后写入，避免误贴错误密钥覆盖原本可用的密钥
+- **真实的「保存并测试」**：向主模型及每个已配置的备用模型各发送一次极短的翻译请求（真实推理调用，消耗极少量 token），全部通过后才写入 API 密钥、Base URL 与设置；任一模型失败会指出具体模型与原因且不覆盖原有可用配置。DeepSeek 未配置备用模型时默认保持「无（不回退）」，不会自动填入备用模型
 - **翻译目标语言**：自动（跟随界面语言，原版行为）或固定为中文 / English / Français
 - **界面语言切换**：中文（默认）/ English / Français
 
@@ -26,12 +26,13 @@
 在设置页完成配置（可从主工具栏按钮、邮件工具栏翻译按钮的右键菜单、邮件横幅，或附加组件管理器中打开）：
 
 1. **API Provider**：Google Gemini / DeepSeek / OpenAI-compatible 三选一
-2. **API 密钥**：当前 provider 专属密钥，输入后自动探测模型列表
-3. **主模型 / 备用模型 1 / 备用模型 2**：从探测到的模型中选择；备用模型可选「无（不回退）」
-4. **Base URL**（仅 OpenAI-compatible 模式）：自定义端点，如 `https://api.openai.com/v1`、`http://localhost:11434/v1`（Ollama）
-5. **翻译目标语言**：自动 / 中文 / English / Français
-6. **翻译缓存**：开关「打开已翻译过的邮件时自动显示缓存译文」、查看缓存条数、一键清空缓存
-7. 点击 **保存并测试** 验证密钥/端点是否可用；只有测试成功才会保存 API 密钥与 Base URL（其余选项修改即生效）
+2. **API 密钥**：当前 provider 专属密钥；输入本身不会发请求
+3. **获取模型列表**：点击后才会请求 `/models` 并填充下拉框（使用表单里当前填写的密钥与 Base URL，不保存设置；失败会提示检查密钥或端点）
+4. **主模型 / 备用模型 1 / 备用模型 2**：从列表中选择；备用模型可选「无（不回退）」，新配置/DeepSeek 默认即为空
+5. **Base URL**（仅 OpenAI-compatible 模式）：自定义端点，如 `https://api.openai.com/v1`、`http://localhost:11434/v1`（Ollama）
+6. **翻译目标语言**：自动 / 中文 / English / Français
+7. **翻译缓存**：开关「打开已翻译过的邮件时自动显示缓存译文」、查看缓存条数、一键清空缓存
+8. 点击 **保存并测试**：向主模型与已配置的备用模型各发送一次极短的翻译请求进行真实验证，全部通过才会保存 API 密钥、Base URL 及其他设置；失败时显示具体失败模型与原因且不保存
 
 API 密钥获取：Google Gemini 可在 [https://aistudio.google.com/apikey](https://aistudio.google.com/apikey) 免费申请；DeepSeek 在 [https://platform.deepseek.com/api_keys](https://platform.deepseek.com/api_keys) 申请。
 
@@ -50,6 +51,7 @@ API 密钥获取：Google Gemini 可在 [https://aistudio.google.com/apikey](htt
 - 不发送：账号密码、邮箱凭据、邮件头、收件人、主题、附件及任何邮箱元数据
 - API 密钥：保存在扩展本地存储（`browser.storage.local`），仅用于向配置的 provider 验证请求
 - 翻译缓存：保存在扩展本地存储（`browser.storage.local`，最多 200 条），可在设置页一键清空
+- 保存并测试：会向当前主模型及已配置的备用模型各发送一条极短的测试文本（`Hello, this is a connection test.`）以验证密钥/模型可用，产生真实 API 调用与少量 token 消耗；不会发送任何邮件内容
 - 建议：请勿翻译敏感或机密内容
 
 ## 构建与测试

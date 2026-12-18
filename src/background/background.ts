@@ -227,6 +227,9 @@ browser.runtime.onMessage.addListener((message: any, sender) => {
     if (message?.action === "clearCache") {
         return clearTranslationCache();
     }
+    if (message?.action === "testModels") {
+        return handleTestModelsMessage(message);
+    }
     return;
 });
 
@@ -715,23 +718,23 @@ function buildModelChain(
     return chain;
 }
 
-async function callTranslationAPI(
-    text: string,
-    targetLang: string,
-    onProgress: (statusMessage: string) => void,
-): Promise<TranslationResult> {
-    const config = await getTranslationConfig();
-    const systemPrompt = buildSystemPrompt(targetLang);
-
-    const isDeepSeek =
+function isDeepSeekConfig(
+    config: Pick<TranslationConfig, "apiMode" | "baseUrl">,
+): boolean {
+    return (
         config.apiMode === "deepseek" ||
         (config.apiMode === "openai" &&
-            (config.baseUrl || "").includes("api.deepseek.com"));
+            (config.baseUrl || "").includes("api.deepseek.com"))
+    );
+}
 
+// Resolve the ordered model chain (primary -> fallbacks) for a config,
+// applying the provider default model and dropping retired Gemini models.
+function resolveModelCandidates(config: TranslationConfig): string[] {
     const defaultModel =
         config.apiMode === "gemini"
             ? DEFAULT_MODEL_GEMINI
-            : isDeepSeek
+            : isDeepSeekConfig(config)
                 ? DEFAULT_MODEL_DEEPSEEK
                 : DEFAULT_MODEL_OPENAI;
 
@@ -741,13 +744,25 @@ async function callTranslationAPI(
         defaultModel,
     );
     if (config.apiMode === "gemini") {
-        // Gemini 2.x is no longer supported: drop such ids from the chain so
-        // legacy saved settings transparently fall back to the default model.
+        // Gemini 1.x / 2.x are no longer supported: drop such ids from the
+        // chain so legacy saved settings fall back to the default model.
         candidates = candidates.filter((m) => !isUnsupportedGeminiModel(m));
         if (!candidates.length) {
             candidates = [DEFAULT_MODEL_GEMINI];
         }
     }
+    return candidates;
+}
+
+async function callTranslationAPI(
+    text: string,
+    targetLang: string,
+    onProgress: (statusMessage: string) => void,
+): Promise<TranslationResult> {
+    const config = await getTranslationConfig();
+    const systemPrompt = buildSystemPrompt(targetLang);
+    const isDeepSeek = isDeepSeekConfig(config);
+    const candidates = resolveModelCandidates(config);
 
     const attempts: string[] = [];
 
@@ -1024,4 +1039,98 @@ async function callOpenAICompatibleSingle(
     }
 
     return String(content);
+}
+
+interface ModelTestResult {
+    model: string;
+    ok: boolean;
+    reason?: string;
+}
+
+const TEST_TRANSLATION_TEXT = "Hello, this is a connection test.";
+
+// "Save & Test" sends one tiny real translation request to every configured
+// model (primary + non-empty fallbacks), each tested independently: a failure
+// on the primary is reported as-is instead of silently falling back, so the
+// settings page can tell the user exactly which model does not work.
+async function testModelsForSettings(
+    config: TranslationConfig,
+    targetLang?: string,
+): Promise<{ results: ModelTestResult[] }> {
+    const lang = targetLang || (await getResolvedTargetLanguage());
+    const systemPrompt = buildSystemPrompt(lang);
+    const isDeepSeek = isDeepSeekConfig(config);
+    const models = resolveModelCandidates(config);
+    const results: ModelTestResult[] = [];
+
+    for (const model of models) {
+        try {
+            const raw =
+                config.apiMode === "gemini"
+                    ? await callGeminiSingle(
+                        TEST_TRANSLATION_TEXT,
+                        systemPrompt,
+                        model,
+                        config.apiKey,
+                    )
+                    : await callOpenAICompatibleSingle(
+                        TEST_TRANSLATION_TEXT,
+                        systemPrompt,
+                        model,
+                        config,
+                        isDeepSeek,
+                    );
+            const text = cleanModelOutput(raw);
+            if (!text) {
+                throw new Error(await getMessage("translationApiError"));
+            }
+            results.push({ model, ok: true });
+        } catch (err) {
+            const reason =
+                err instanceof ApiRequestError
+                    ? err.shortReason
+                    : err instanceof Error
+                        ? err.message
+                        : String(err);
+            results.push({ model, ok: false, reason });
+        }
+    }
+
+    return { results };
+}
+
+async function handleTestModelsMessage(
+    message: any,
+): Promise<{ results: ModelTestResult[] }> {
+    const cfg = message?.config || {};
+    const apiMode: ApiMode =
+        cfg.apiMode === "deepseek" || cfg.apiMode === "openai"
+            ? cfg.apiMode
+            : "gemini";
+    const config: TranslationConfig = {
+        apiKey: typeof cfg.apiKey === "string" ? cfg.apiKey.trim() : "",
+        apiMode,
+        model:
+            typeof cfg.model === "string" && cfg.model.trim()
+                ? cfg.model.trim()
+                : undefined,
+        fallbackModels: Array.isArray(cfg.fallbackModels)
+            ? cfg.fallbackModels.filter(
+                (m: unknown): m is string =>
+                    typeof m === "string" && m.trim().length > 0,
+            )
+            : [],
+        baseUrl: typeof cfg.baseUrl === "string" ? cfg.baseUrl : undefined,
+    };
+
+    if (!config.apiKey) {
+        return { results: [] };
+    }
+
+    const targetLang =
+        typeof message?.targetLang === "string" &&
+        message.targetLang !== "auto"
+            ? message.targetLang
+            : undefined;
+    return testModelsForSettings(config, targetLang);
 }

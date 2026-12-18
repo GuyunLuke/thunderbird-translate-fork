@@ -741,6 +741,112 @@ await test("设置页消息：getCacheStats / clearCache / openOptionsPage", asy
     assert.equal(env.state.optionsOpened, 1);
 });
 
+await test("runtime testModels：对主模型与备用模型各发一次真实翻译请求，全部成功", async () => {
+    const env = createBackgroundEnv({});
+    await loadBackground();
+    const listener = env.listeners.runtimeMessage[0];
+
+    const res = await listener(
+        {
+            action: "testModels",
+            config: {
+                apiMode: "gemini",
+                apiKey: "test-key",
+                model: "gemini-3.8-flash",
+                fallbackModels: ["gemini-3.5-flash-lite", ""],
+                baseUrl: "",
+            },
+            targetLang: "zh_CN",
+        },
+        {},
+    );
+
+    assert.deepEqual(res.results, [
+        { model: "gemini-3.8-flash", ok: true },
+        { model: "gemini-3.5-flash-lite", ok: true },
+    ]);
+    assert.equal(env.state.fetchCalls.length, 2);
+    assert.deepEqual(
+        env.state.fetchCalls.map((c) => c.model),
+        ["gemini-3.8-flash", "gemini-3.5-flash-lite"],
+    );
+    for (const call of env.state.fetchCalls) {
+        assert.equal(call.headers["x-goog-api-key"], "test-key");
+        assert.ok(call.body.systemInstruction.parts[0].text.includes("Simplified Chinese"));
+        assert.ok(
+            call.body.contents[0].parts[0].text.includes(
+                "Hello, this is a connection test.",
+            ),
+        );
+        assert.deepEqual(
+            call.body.generationConfig.thinkingConfig,
+            { thinkingLevel: call.model === "gemini-3.5-flash-lite" ? "minimal" : "low" },
+        );
+    }
+});
+
+await test("runtime testModels：单个模型失败时报告具体模型与原因，不自动切换", async () => {
+    const env = createBackgroundEnv({});
+    env.state.fetchHandler = async (call) => {
+        if (call.model === "gemini-3.8-flash") {
+            return response(503, { error: { message: "overloaded" } });
+        }
+        return geminiOk("连接测试");
+    };
+    await loadBackground();
+    const listener = env.listeners.runtimeMessage[0];
+
+    const res = await listener(
+        {
+            action: "testModels",
+            config: {
+                apiMode: "gemini",
+                apiKey: "test-key",
+                model: "gemini-3.8-flash",
+                fallbackModels: ["gemini-3.5-flash-lite"],
+                baseUrl: "",
+            },
+            targetLang: "zh_CN",
+        },
+        {},
+    );
+
+    assert.deepEqual(res.results, [
+        { model: "gemini-3.8-flash", ok: false, reason: "HTTP 503" },
+        { model: "gemini-3.5-flash-lite", ok: true },
+    ]);
+    assert.equal(env.state.fetchCalls.length, 2);
+});
+
+await test("runtime testModels：DeepSeek 未配置备用模型时只测试主模型（默认 deepseek-flash）", async () => {
+    const env = createBackgroundEnv({});
+    await loadBackground();
+    const listener = env.listeners.runtimeMessage[0];
+
+    const res = await listener(
+        {
+            action: "testModels",
+            config: {
+                apiMode: "deepseek",
+                apiKey: "ds-key",
+                model: "",
+                fallbackModels: [],
+                baseUrl: "",
+            },
+            targetLang: "en",
+        },
+        {},
+    );
+
+    assert.deepEqual(res.results, [{ model: "deepseek-flash", ok: true }]);
+    assert.equal(env.state.fetchCalls.length, 1);
+    const call = env.state.fetchCalls[0];
+    assert.ok(call.url.endsWith("api.deepseek.com/chat/completions"));
+    assert.equal(call.body.model, "deepseek-flash");
+    assert.deepEqual(call.body.thinking, { type: "disabled" });
+    assert.equal(call.headers.Authorization, "Bearer ds-key");
+});
+
 await test("主工具栏按钮与右键菜单：直达设置页 / 触发重新翻译", async () => {
     const env = createBackgroundEnv({
         apiKeyGemini: "k",
@@ -1226,6 +1332,7 @@ function createOptionsEnv(storageInit = {}) {
     mk("input", "baseUrlInput");
     mk("p", "status");
     mk("button", "testButton");
+    mk("button", "fetchModelsButton");
     mk("input", "autoShowCachedCheckbox");
     mk("span", "cacheCountLabel");
     mk("button", "clearCacheButton");
@@ -1258,6 +1365,8 @@ function createOptionsEnv(storageInit = {}) {
         sentMessages: [],
         fetchCalls: [],
         cleared: 0,
+        testCalls: [],
+        testModelsHandler: null,
     };
 
     const browser = {
@@ -1270,6 +1379,19 @@ function createOptionsEnv(storageInit = {}) {
                     state.cleared++;
                     state.cacheCount = 0;
                     return { ok: true };
+                }
+                if (msg.action === "testModels") {
+                    state.testCalls.push(msg);
+                    if (state.testModelsHandler) {
+                        return state.testModelsHandler(msg);
+                    }
+                    const models = [];
+                    if (msg.config?.model) models.push(msg.config.model);
+                    for (const m of msg.config?.fallbackModels || []) {
+                        if (m) models.push(m);
+                    }
+                    if (!models.length) models.push("default-model");
+                    return { results: models.map((model) => ({ model, ok: true })) };
                 }
                 return undefined;
             },
@@ -1327,7 +1449,7 @@ async function loadOptions() {
     await sleep(30);
 }
 
-await test("设置页初始化：回填语言/目标语言/密钥/模型，并本地化文案", async () => {
+await test("设置页初始化：回填语言/目标语言/密钥/模型，并本地化文案；加载时不自动请求模型列表", async () => {
     const env = createOptionsEnv({
         language: "en",
         targetLang: "fr",
@@ -1346,17 +1468,32 @@ await test("设置页初始化：回填语言/目标语言/密钥/模型，并�
     assert.equal(env.byId.get("fallbackModel2Select").value, "");
     assert.equal(env.i18nEls[0].textContent, "Thunderbird Translate Fork Settings");
     assert.equal(env.placeholderEls[0].placeholder, "Enter your API key");
+    assert.equal(env.state.fetchCalls.length, 0, "loading must not fetch the model list");
 
-    // probe filtered out non-generative models (embedding / imagen)
-    const modelOptions = env.byId.get("modelSelect").children.map((o) => o.value);
-    assert.deepEqual(modelOptions, ["gemini-3.8-flash", "gemini-3.1-pro-preview"]);
-    // probe uses the header, not ?key=
+    // 下拉框先只包含已保存的模型
+    assert.deepEqual(
+        env.byId.get("modelSelect").children.map((o) => o.value),
+        ["gemini-3.1-pro-preview", "gemini-3.8-flash"],
+    );
+
+    // 点击“获取模型列表”才请求，且过滤掉非生成/非文本模型
+    await env.byId.get("fetchModelsButton").onclick();
+    assert.equal(env.state.fetchCalls.length, 1);
     const probe = env.state.fetchCalls[0];
-    assert.ok(!probe.url.includes("key="));
+    assert.ok(probe.url.includes("generativelanguage"));
+    assert.ok(!probe.url.includes("key="), "key must be sent via header, not query");
     assert.equal(probe.init.headers["x-goog-api-key"], "g-key");
+    assert.deepEqual(
+        env.byId.get("modelSelect").children.map((o) => o.value),
+        ["gemini-3.8-flash", "gemini-3.1-pro-preview"],
+    );
+    // 已选的主模型/备用模型在列表刷新后保持不变
+    assert.equal(env.byId.get("modelSelect").value, "gemini-3.1-pro-preview");
+    assert.equal(env.byId.get("fallbackModel1Select").value, "gemini-3.8-flash");
+    assert.equal(env.byId.get("status").textContent, "Fetched 2 model(s).");
 });
 
-await test("设置页忽略已保存的 Gemini 1.x/2.x 模型，过滤非文本变体，备用晋升不重复", async () => {
+await test("设置页忽略已保存的 Gemini 1.x/2.x 模型，备用晋升不重复，获取列表时过滤 1.x/2.x 与非文本变体", async () => {
     const env = createOptionsEnv({
         apiMode: "gemini",
         apiKeyGemini: "g-key",
@@ -1365,9 +1502,11 @@ await test("设置页忽略已保存的 Gemini 1.x/2.x 模型，过滤非文本�
     });
     await loadOptions();
 
-    const modelOptions = env.byId.get("modelSelect").children.map((o) => o.value);
-    assert.deepEqual(modelOptions, ["gemini-3.8-flash", "gemini-3.1-pro-preview"]);
-    // 旧主模型被丢弃，原备用 1（3.1-pro-preview）晋升为主模型
+    // 加载时：旧主模型被丢弃，原备用 1（3.1-pro-preview）晋升为主模型
+    assert.deepEqual(
+        env.byId.get("modelSelect").children.map((o) => o.value),
+        ["gemini-3.1-pro-preview"],
+    );
     assert.equal(env.byId.get("modelSelect").value, "gemini-3.1-pro-preview");
     // 晋升后不再同时留在备用槽中
     assert.equal(env.byId.get("fallbackModel1Select").value, "");
@@ -1376,9 +1515,25 @@ await test("设置页忽略已保存的 Gemini 1.x/2.x 模型，过滤非文本�
         const values = env.byId.get(id).children.map((o) => o.value);
         assert.ok(!values.some((m) => /^gemini-[12]\b/.test(m)), `${id} still offers 1.x/2.x: ${values}`);
     }
+
+    // 点击获取列表：过滤 1.x/2.x、embedding/imagen 以及 -image/-tts/-live/nano-banana
+    await env.byId.get("fetchModelsButton").onclick();
+    assert.deepEqual(
+        env.byId.get("modelSelect").children.map((o) => o.value),
+        ["gemini-3.8-flash", "gemini-3.1-pro-preview"],
+    );
+    assert.equal(env.byId.get("modelSelect").value, "gemini-3.1-pro-preview");
+    assert.equal(env.byId.get("fallbackModel1Select").value, "");
+    for (const id of ["modelSelect", "fallbackModel1Select", "fallbackModel2Select"]) {
+        const values = env.byId.get(id).children.map((o) => o.value);
+        assert.ok(
+            !values.some((m) => /^gemini-[12]\b|-image|-tts|-live\b|nano-banana/.test(m)),
+            `${id} offers unsupported/non-text model: ${values}`,
+        );
+    }
 });
 
-await test("切换 Provider 立即持久化 apiMode，并加载该 Provider 的密钥与模型", async () => {
+await test("切换 Provider 立即持久化 apiMode，并加载该 Provider 的密钥与模型（不自动请求列表）", async () => {
     const env = createOptionsEnv({
         apiMode: "gemini",
         apiKeyGemini: "g-key",
@@ -1400,12 +1555,16 @@ await test("切换 Provider 立即持久化 apiMode，并加载该 Provider 的�
     assert.equal(env.storageLocal.data.apiKeyGemini, "g-key");
     assert.equal(env.byId.get("apiKeyInput").value, "ds-key");
     assert.equal(env.byId.get("modelSelect").value, "deepseek-v4-pro");
+    assert.equal(env.byId.get("fallbackModel1Select").value, "deepseek-v4-flash");
     assert.equal(env.byId.get("baseUrlRow").style.display, "none");
-    const modelOptions = env.byId.get("modelSelect").children.map((o) => o.value);
-    assert.deepEqual(modelOptions, ["deepseek-v4-flash", "deepseek-v4-pro"]);
+    assert.equal(env.state.fetchCalls.length, 0, "switching providers must not auto-fetch models");
+    assert.deepEqual(
+        env.byId.get("modelSelect").children.map((o) => o.value),
+        ["deepseek-v4-pro", "deepseek-v4-flash"],
+    );
 });
 
-await test("输入密钥后自动探测模型但不落盘（分层持久化：密钥仅由「保存并测试」写入）", async () => {
+await test("输入密钥不会自动请求模型列表；点「获取模型列表」才请求且不保存密钥", async () => {
     const env = createOptionsEnv({ apiMode: "gemini", apiKeyGemini: "" });
     await loadOptions();
     env.state.fetchCalls.length = 0;
@@ -1416,14 +1575,72 @@ await test("输入密钥后自动探测模型但不落盘（分层持久化：�
     await input.dispatch("change");
     await sleep(750);
 
-    // probing still happens so the dropdown can be filled...
-    const probe = env.state.fetchCalls.find((c) => c.url.includes("generativelanguage"));
-    assert.ok(probe, "model list should be probed");
-    assert.equal(probe.init.headers["x-goog-api-key"], "typed-key");
-    const modelOptions = env.byId.get("modelSelect").children.map((o) => o.value);
-    assert.deepEqual(modelOptions, ["gemini-3.8-flash", "gemini-3.1-pro-preview"]);
-    // ...but the unverified key must not be persisted
+    // 仅输入密钥不会触发任何请求，也不会保存未验证的密钥
+    assert.equal(env.state.fetchCalls.length, 0, "typing the key must not auto-fetch models");
     assert.ok(!env.storageLocal.data.apiKeyGemini, "unverified key must not be persisted");
+
+    await env.byId.get("fetchModelsButton").onclick();
+    assert.equal(env.state.fetchCalls.length, 1);
+    const probe = env.state.fetchCalls[0];
+    assert.ok(probe.url.includes("generativelanguage"));
+    assert.equal(probe.init.headers["x-goog-api-key"], "typed-key");
+    assert.deepEqual(
+        env.byId.get("modelSelect").children.map((o) => o.value),
+        ["gemini-3.8-flash", "gemini-3.1-pro-preview"],
+    );
+    // 获取列表依然不落盘密钥
+    assert.ok(!env.storageLocal.data.apiKeyGemini, "fetching the list must not persist the key");
+    assert.equal(env.byId.get("status").textContent, "已获取 2 个模型。");
+});
+
+await test("获取模型列表失败时提示错误且不修改下拉框", async () => {
+    const env = createOptionsEnv({
+        apiMode: "gemini",
+        apiKeyGemini: "g-key",
+        modelGemini: "gemini-3.8-flash",
+    });
+    await loadOptions();
+    globalThis.fetch = async (url) => {
+        const urlStr = String(url);
+        if (urlStr.startsWith("_locales/")) return response(200, localeData[urlStr.split("/")[1]]);
+        return response(401, { error: { message: "bad key" } });
+    };
+
+    await env.byId.get("fetchModelsButton").onclick();
+    assert.equal(env.byId.get("status").textContent, "获取模型列表失败，请检查 API 密钥或端点。");
+    assert.deepEqual(
+        env.byId.get("modelSelect").children.map((o) => o.value),
+        ["gemini-3.8-flash"],
+    );
+});
+
+await test("DeepSeek 未保存备用模型时默认备用为空；获取列表不会自动填入备用模型", async () => {
+    const env = createOptionsEnv({
+        apiMode: "deepseek",
+        apiKeyDeepSeek: "ds-key",
+    });
+    await loadOptions();
+
+    assert.equal(env.byId.get("modelSelect").value, "");
+    assert.equal(env.byId.get("fallbackModel1Select").value, "");
+    assert.equal(env.byId.get("fallbackModel2Select").value, "");
+
+    await env.byId.get("fetchModelsButton").onclick();
+    const deepseekCall = env.state.fetchCalls.find((c) => c.url.includes("api.deepseek.com"));
+    assert.ok(deepseekCall, "fetching models must call the DeepSeek endpoint");
+    assert.equal(deepseekCall.init.headers.Authorization, "Bearer ds-key");
+    assert.equal(env.byId.get("modelSelect").value, "deepseek-v4-flash");
+    // 关键：未配置备用模型时两个备用下拉框保持“无（不回退）”
+    assert.equal(env.byId.get("fallbackModel1Select").value, "");
+    assert.equal(env.byId.get("fallbackModel2Select").value, "");
+
+    // 保存并测试时送给后台的备用模型列表为空
+    await env.byId.get("testButton").onclick();
+    assert.equal(env.state.testCalls.length, 1);
+    assert.deepEqual(env.state.testCalls[0].config.fallbackModels, []);
+    assert.equal(env.state.testCalls[0].config.model, "deepseek-v4-flash");
+    assert.equal(env.byId.get("status").textContent, "测试通过，设置已保存（deepseek-v4-flash）。");
+    assert.equal(env.storageLocal.data.apiKeyDeepSeek, "ds-key");
 });
 
 await test("目标语言 / 自动显示缓存 / 备用模型即时持久化，Base URL 仅由「保存并测试」落盘", async () => {
@@ -1471,63 +1688,91 @@ await test("清空缓存按钮：通知后台清空并刷新计数", async () =>
     assert.equal(env.byId.get("status").textContent, "已清空翻译缓存。");
 });
 
-await test("保存并测试：密钥无效时显示错误；有效时保存全部设置", async () => {
+await test("保存并测试：向后台发送主模型与备用模型的真实翻译测试，全部通过后保存设置", async () => {
     const env = createOptionsEnv({ apiMode: "gemini", apiKeyGemini: "" });
     await loadOptions();
 
     const input = env.byId.get("apiKeyInput");
     input.value = "k";
-    await env.byId.get("testButton").onclick();
-    await sleep(20);
-    assert.equal(env.byId.get("status").textContent, "设置保存成功！");
-    assert.equal(env.storageLocal.data.apiKeyGemini, "k");
-    assert.equal(env.storageLocal.data.apiMode, "gemini");
+    await env.byId.get("fetchModelsButton").onclick();
+    const fb1 = env.byId.get("fallbackModel1Select");
+    fb1.value = "gemini-3.1-pro-preview";
+    await fb1.dispatch("change");
 
-    // invalid key -> error status, settings untouched
-    globalThis.fetch = async (url) => {
-        if (String(url).startsWith("_locales/")) {
-            return response(200, localeData[String(url).split("/")[1]]);
-        }
-        return response(401, { error: "bad key" });
-    };
-    input.value = "bad";
     await env.byId.get("testButton").onclick();
-    await sleep(20);
-    assert.equal(env.byId.get("status").textContent, "API 密钥或端点无效，请重试。");
+
+    assert.equal(env.state.testCalls.length, 1);
+    const call = env.state.testCalls[0];
+    assert.equal(call.config.apiMode, "gemini");
+    assert.equal(call.config.apiKey, "k");
+    assert.equal(call.config.model, "gemini-3.8-flash");
+    assert.deepEqual(call.config.fallbackModels, ["gemini-3.1-pro-preview"]);
+    assert.equal(env.byId.get("status").textContent, "测试通过，设置已保存（gemini-3.8-flash, gemini-3.1-pro-preview）。");
     assert.equal(env.storageLocal.data.apiKeyGemini, "k");
+    assert.equal(env.storageLocal.data.modelGemini, "gemini-3.8-flash");
+    assert.deepEqual(env.storageLocal.data.fallbackModelsGemini, ["gemini-3.1-pro-preview", ""]);
+    assert.equal(env.storageLocal.data.apiMode, "gemini");
 });
 
-await test("输入错误密钥并触发 input/change 后点「保存并测试」返回 401：原可用密钥不被覆盖", async () => {
+await test("保存并测试：任一模型测试失败时不保存设置，并显示失败模型与原因", async () => {
+    const env = createOptionsEnv({
+        apiMode: "gemini",
+        apiKeyGemini: "old-key",
+        modelGemini: "gemini-3.8-flash",
+        fallbackModelsGemini: ["gemini-3.5-flash-lite", ""],
+    });
+    await loadOptions();
+    env.state.testModelsHandler = () => ({
+        results: [
+            { model: "gemini-3.8-flash", ok: true },
+            { model: "gemini-3.5-flash-lite", ok: false, reason: "HTTP 401" },
+        ],
+    });
+
+    const input = env.byId.get("apiKeyInput");
+    input.value = "bad-key";
+    await env.byId.get("testButton").onclick();
+
+    assert.equal(
+        env.byId.get("status").textContent,
+        "测试失败（gemini-3.5-flash-lite：HTTP 401），设置未保存。",
+    );
+    // 未通过验证的密钥/设置不得覆盖原有可用配置
+    assert.equal(env.storageLocal.data.apiKeyGemini, "old-key");
+    assert.equal(env.storageLocal.data.modelGemini, "gemini-3.8-flash");
+    assert.deepEqual(env.storageLocal.data.fallbackModelsGemini, ["gemini-3.5-flash-lite", ""]);
+});
+
+await test("输入错误密钥后点「保存并测试」返回 401：原可用密钥不被覆盖", async () => {
     const env = createOptionsEnv({
         apiMode: "gemini",
         apiKeyGemini: "good-key",
         modelGemini: "gemini-3.8-flash",
     });
     await loadOptions();
-
-    globalThis.fetch = async (url) => {
-        const urlStr = String(url);
-        if (urlStr.startsWith("_locales/")) {
-            return response(200, localeData[urlStr.split("/")[1]]);
-        }
-        return response(401, { error: { message: "API key not valid" } });
-    };
+    env.state.testModelsHandler = (msg) => ({
+        results: [{ model: msg.config.model, ok: false, reason: "HTTP 401" }],
+    });
 
     const input = env.byId.get("apiKeyInput");
     input.value = "bad-key";
     await input.dispatch("input");
     await input.dispatch("change");
     await sleep(750);
-    // blurring/typing alone must not have overwritten the stored key
+    // 仅输入不会覆盖已存密钥
     assert.equal(env.storageLocal.data.apiKeyGemini, "good-key");
+    assert.equal(env.state.fetchCalls.length, 0, "typing must not fetch models automatically");
 
     await env.byId.get("testButton").onclick();
     await sleep(30);
-    assert.equal(env.byId.get("status").textContent, "API 密钥或端点无效，请重试。");
+    assert.equal(
+        env.byId.get("status").textContent,
+        "测试失败（gemini-3.8-flash：HTTP 401），设置未保存。",
+    );
     assert.equal(env.storageLocal.data.apiKeyGemini, "good-key");
 });
 
-await test("探活挂起 / 去抖未触发时切换 Provider：旧 Provider 的模型列表与密钥不污染新 Provider", async () => {
+await test("获取模型列表请求在途时切换 Provider：旧 Provider 的列表不污染新 Provider", async () => {
     const env = createOptionsEnv({
         apiMode: "gemini",
         apiKeyGemini: "g-key",
@@ -1536,9 +1781,9 @@ await test("探活挂起 / 去抖未触发时切换 Provider：旧 Provider 的�
         fallbackModelsDeepSeek: ["deepseek-v4-flash", ""],
     });
 
-    let releaseGeminiProbe;
+    let releaseGeminiList;
     const geminiGate = new Promise((resolve) => {
-        releaseGeminiProbe = resolve;
+        releaseGeminiList = resolve;
     });
     const geminiModels = {
         models: [
@@ -1547,58 +1792,48 @@ await test("探活挂起 / 去抖未触发时切换 Provider：旧 Provider 的�
             { name: "models/gemini-3.1-pro-preview", supportedGenerationMethods: ["generateContent"] },
         ],
     };
-    const deepseekModels = {
-        data: [{ id: "deepseek-v4-flash" }, { id: "deepseek-v4-pro" }],
-    };
-    let typedGeminiCalls = 0;
     globalThis.fetch = async (url, init = {}) => {
         const urlStr = String(url);
         if (urlStr.startsWith("_locales/")) {
             return response(200, localeData[urlStr.split("/")[1]]);
         }
         if (urlStr.includes("generativelanguage")) {
-            const key = (init.headers || {})["x-goog-api-key"];
-            if (key === "g-key") {
-                await geminiGate;
-                return response(200, geminiModels);
-            }
-            typedGeminiCalls++;
+            await geminiGate;
             return response(200, geminiModels);
         }
-        return response(200, deepseekModels);
+        return response(200, {
+            data: [{ id: "deepseek-v4-flash" }, { id: "deepseek-v4-pro" }],
+        });
     };
 
-    await loadOptions(); // initial Gemini probe hangs on geminiGate
+    await loadOptions();
+    // 发起获取模型列表请求（挂起中）
+    const fetchPromise = env.byId.get("fetchModelsButton").onclick();
+    await sleep(10);
 
-    const input = env.byId.get("apiKeyInput");
-    input.value = "typed-key";
-    await input.dispatch("input"); // schedules a 600ms probe for gemini
-
+    // 请求未返回时切换到 DeepSeek
     const modeSelect = env.byId.get("apiModeSelect");
     modeSelect.value = "deepseek";
     await modeSelect.dispatch("change");
-    await sleep(40);
+    await sleep(30);
 
-    // new provider's models are shown and its saved key is untouched
     assert.equal(env.byId.get("apiKeyInput").value, "ds-key");
     assert.equal(env.storageLocal.data.apiKeyDeepSeek, "ds-key");
     assert.deepEqual(
         env.byId.get("modelSelect").children.map((o) => o.value),
-        ["deepseek-v4-flash", "deepseek-v4-pro"],
+        ["deepseek-v4-pro", "deepseek-v4-flash"],
     );
 
-    // the pending debounce timer for the old provider was cancelled
-    await sleep(750);
-    assert.equal(typedGeminiCalls, 0, "stale debounce probe must not fire after switching provider");
-
-    // the in-flight Gemini probe now resolves: it must not overwrite the dropdown
-    releaseGeminiProbe();
-    await sleep(40);
+    // 旧的 Gemini 列表返回后不得污染 DeepSeek 下拉框，也不得显示旧 provider 的状态
+    releaseGeminiList();
+    await fetchPromise;
+    await sleep(20);
     assert.deepEqual(
         env.byId.get("modelSelect").children.map((o) => o.value),
-        ["deepseek-v4-flash", "deepseek-v4-pro"],
-        "stale probe result must not pollute the new provider's dropdown",
+        ["deepseek-v4-pro", "deepseek-v4-flash"],
+        "stale Gemini list must not pollute the DeepSeek dropdown",
     );
+    assert.equal(env.byId.get("status").textContent, "");
     assert.equal(env.storageLocal.data.apiKeyGemini, "g-key");
 });
 
